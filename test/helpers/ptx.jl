@@ -7,8 +7,8 @@ import ..TestRuntime
 struct CompilerParams <: AbstractCompilerParams
     patch::Bool
     alias_classes::Any
-    invariant_loads::Bool
-    CompilerParams(patch::Bool=false, alias_classes=nothing, invariant_loads::Bool=false) =
+    invariant_loads::Any
+    CompilerParams(patch::Bool=false, alias_classes=nothing, invariant_loads=false) =
         new(patch, alias_classes, invariant_loads)
 end
 
@@ -56,7 +56,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     minthreads=nothing, maxthreads=nothing,
                     blocks_per_sm=nothing, maxregs=nothing,
                     fastmath=false, system_atomics=true, patch::Bool=false,
-                    alias_classes=nothing, invariant_loads::Bool=false, kwargs...)
+                    alias_classes=nothing, invariant_loads=false, kwargs...)
     config_kwargs, kwargs = split_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = PTXCompilerTarget(; cap, ptx, feature_set,

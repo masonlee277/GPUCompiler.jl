@@ -234,11 +234,15 @@ function (self::ArgumentAliasScopes)(mod::LLVM.Module)
     # memory of a class that the kernel doesn't write to is invariant for its duration,
     # which lets back-ends use non-coherent loads (`ld.global.nc` on NVPTX). that requires
     # every write in the kernel to be attributed to a class.
-    kernel_argument_invariant_loads(job) || return true
+    invariant = kernel_argument_invariant_loads(job)
+    invariant === false && return true
+    invariant_classes = invariant === true ? nothing : Set{Int}(invariant)
+    invariant_classes !== nothing && isempty(invariant_classes) && return true
     written = Set{Int}()
     tagged_classes = Dict{LLVM.Instruction,Vector{Int}}(tagged)
     all_attributed = true
-    global_as = Set(LLVM.addrspace(first(accessed_pointers(inst)).value_type) for (inst, _) in tagged)
+    global_as = Set(LLVM.addrspace(ptr.value_type)
+                    for (inst, _) in tagged for ptr in accessed_pointers(inst))
     for bb in f.blocks, inst in bb.instructions
         may_write(inst, global_as) || continue
         inst_classes = get(tagged_classes, inst, nothing)
@@ -252,6 +256,7 @@ function (self::ArgumentAliasScopes)(mod::LLVM.Module)
         for (inst, inst_classes) in tagged
             inst isa LLVM.LoadInst || continue
             any(in(written), inst_classes) && continue
+            invariant_classes === nothing || all(in(invariant_classes), inst_classes) || continue
             LLVM.metadata(inst)[LLVM.MD_invariant_load] = MDNode(Metadata[])
         end
     end
@@ -259,16 +264,52 @@ function (self::ArgumentAliasScopes)(mod::LLVM.Module)
     return true
 end
 
+# Runtime/compiler intrinsics that never write to kernel argument memory (some lack an LLVM
+# `memory` attribute on their declaration before intrinsic lowering removes or links them).
+const NON_ARGUMENT_WRITING_CALLS = (
+    "julia.get_pgcstack",
+    "julia.ptls_states",
+    "llvm.trap",
+    "gpu_signal_exception",
+    "gpu_report_exception",
+    "gpu_report_oom",
+    "gpu_report_exception_frame",
+    "gpu_report_exception_name",
+)
+
+# Does `val` trace directly to thread-private stack storage or GPU runtime kernel state,
+# which cannot alias any global-memory kernel argument?
+function is_non_argument_storage(val::LLVM.Value)
+    for _ in 1:64
+        if val isa LLVM.AllocaInst
+            return true
+        elseif val isa LLVM.CallInst
+            callee = val.called_operand
+            return callee isa LLVM.Function && callee.name == "julia.gpu.state_getter"
+        elseif val isa LLVM.GetElementPtrInst || val isa LLVM.BitCastInst ||
+               val isa LLVM.AddrSpaceCastInst || val isa LLVM.IntToPtrInst ||
+               val isa LLVM.PtrToIntInst || val isa LLVM.ExtractValueInst ||
+               val isa LLVM.FreezeInst
+            val = val.operands[1]
+        else
+            return false
+        end
+    end
+    return false
+end
+
 # can this instruction write memory that is visible to the kernel's arguments?
 #
 # XXX: this assumes that distinct non-generic address spaces are disjoint, which holds for
 #      PTX (where `global_as` is the global address space) but not for every target.
-function may_write(inst::LLVM.Instruction, global_as)
+function may_write(inst::LLVM.Instruction, global_as,
+                   visited::Union{Nothing,Set{LLVM.Function}}=nothing)
     if inst isa LLVM.StoreInst || inst isa LLVM.AtomicRMWInst ||
        inst isa LLVM.AtomicCmpXchgInst
         ptr = inst isa LLVM.StoreInst ? inst.operands[2] : inst.operands[1]
         as = LLVM.addrspace(ptr.value_type)
-        return as == 0 || as in global_as
+        (as == 0 || 0 in global_as || as in global_as) || return false
+        return !is_non_argument_storage(ptr)
     elseif inst isa LLVM.FenceInst
         return false
     elseif inst isa LLVM.LoadInst
@@ -279,8 +320,11 @@ function may_write(inst::LLVM.Instruction, global_as)
         accessed_pointers(inst) !== nothing && return true
         callee = inst.called_operand
         callee isa LLVM.Function || return true
-        # barriers order memory operations, but don't write memory themselves
-        startswith(callee.name, "llvm.nvvm.barrier") && return false
+        name = callee.name
+        # barriers, stack-lifetime markers, and GPU exception/TLS intrinsics don't write
+        # kernel argument memory
+        (startswith(name, "llvm.nvvm.barrier") || startswith(name, "llvm.lifetime.") ||
+         name in NON_ARGUMENT_WRITING_CALLS) && return false
         # LLVM's memory effects: 2 bits (ref, mod) per location, where argument memory
         # is location 0 and other memory location 2; inaccessible memory can't be ours
         for attrs in (LLVM.function_attributes(callee),
@@ -290,6 +334,17 @@ function may_write(inst::LLVM.Instruction, global_as)
                 LLVM.kind(attr) == LLVM.kind(EnumAttribute("memory", 0)) || continue
                 return (LLVM.value(attr) & ((0x2 << 0) | (0x2 << 4))) != 0
             end
+        end
+        # inspect helper definitions in this module (e.g. cold exception thunks) rather than
+        # failing conservatively
+        if !isdeclaration(callee)
+            seen = visited === nothing ? Set{LLVM.Function}() : visited
+            callee in seen && return false
+            push!(seen, callee)
+            for cbb in callee.blocks, cinst in cbb.instructions
+                may_write(cinst, global_as, seen) && return true
+            end
+            return false
         end
         return true
     end

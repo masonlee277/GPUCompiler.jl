@@ -256,14 +256,61 @@ end
             ptr::Core.LLVMPtr{Float32,1}
             len::Int
         end
+        struct GenericBuffer
+            ptr::Core.LLVMPtr{Float32,0}
+            len::Int
+        end
         function kernel(y::Buffer, x::Buffer)
             unsafe_store!(y.ptr, 1f0)
             v = unsafe_load(x.ptr)
             unsafe_store!(y.ptr, v + 1f0)
             return
         end
+        function kernel3(y::Buffer, x::Buffer, z::Buffer)
+            unsafe_store!(y.ptr, unsafe_load(x.ptr, 1, Val(4)) + unsafe_load(z.ptr, 1, Val(4)), 1, Val(4))
+            return
+        end
+        function kernel_checked(y::Buffer, x::Buffer, cond::Bool)
+            cond && throw(BoundsError())
+            unsafe_store!(y.ptr, unsafe_load(x.ptr) + 1f0)
+            return
+        end
+        @noinline function parameterized_throw(v::Float32)
+            throw(DomainError(v))
+        end
+        function kernel_param_throw(y::Buffer, x::Buffer, cond::Bool)
+            v = unsafe_load(x.ptr, 1, Val(4))
+            cond && parameterized_throw(v)
+            unsafe_store!(y.ptr, v + 1f0, 1, Val(4))
+            return
+        end
+        @noinline function opaque_global_write()
+            unsafe_store!(reinterpret(Core.LLVMPtr{Float32,1}, UInt(0x1000)), 1f0)
+            return
+        end
+        function kernel_untracked_write(y::Buffer, x::Buffer, cond::Bool)
+            cond && opaque_global_write()
+            unsafe_store!(y.ptr, unsafe_load(x.ptr) + 1f0)
+            return
+        end
+        @noinline function helper_ptr_write(p::Core.LLVMPtr{Float32,1})
+            unsafe_store!(p, 1f0)
+            return
+        end
+        function kernel_param_write(y::Buffer, x::Buffer, p::Core.LLVMPtr{Float32,1}, cond::Bool)
+            cond && helper_ptr_write(p)
+            unsafe_store!(y.ptr, unsafe_load(x.ptr, 1, Val(4)) + 1f0, 1, Val(4))
+            return
+        end
+        function kernel_generic_untracked_as1(y::GenericBuffer, x::GenericBuffer,
+                                              p::Core.LLVMPtr{Float32,1})
+            unsafe_store!(p, 1f0)
+            unsafe_store!(y.ptr, unsafe_load(x.ptr, 1, Val(4)) + 1f0, 1, Val(4))
+            return
+        end
     end
     tt = Tuple{mod.Buffer, mod.Buffer}
+    tt3 = Tuple{mod.Buffer, mod.Buffer, mod.Buffer}
 
     # without alias information, the load of `x` may observe the first store to `y`
     @test @filecheck begin
@@ -302,6 +349,67 @@ end
         PTX.code_native(mod.kernel, tt; kernel=true, alias_classes=disjoint,
                         invariant_loads=true)
     end
+
+    # per-class invariant_loads marks only the requested unwritten class(es)
+    disjoint3 = [(2, 0, 1), (3, 0, 2), (4, 0, 3)]
+    ir_sel = sprint(io -> PTX.code_llvm(io, mod.kernel3, tt3; kernel=true, raw=true,
+                                        alias_classes=disjoint3, invariant_loads=[3]))
+    @test length(collect(eachmatch(r"\bload float\b", ir_sel))) == 2
+    @test length(collect(eachmatch(r"!invariant\.load", ir_sel))) == 1
+    ptx_sel = sprint(io -> PTX.code_native(io, mod.kernel3, tt3; kernel=true,
+                                           alias_classes=disjoint3, invariant_loads=[3]))
+    @test length(collect(eachmatch(r"ld\.global\.nc\.", ptx_sel))) == 1
+    @test length(collect(eachmatch(r"ld\.global\.(?!nc\.)", ptx_sel))) == 1
+
+    # empty invariant_loads collection disables !invariant.load
+    ir_empty = sprint(io -> PTX.code_llvm(io, mod.kernel3, tt3; kernel=true, raw=true,
+                                          alias_classes=disjoint3, invariant_loads=Int[]))
+    @test !occursin("!invariant.load", ir_empty)
+
+    # soundness: a requested class that is written by the kernel must not become invariant
+    aliased_yz = [(2, 0, 1), (3, 0, 2), (4, 0, 1)]
+    ir_written = sprint(io -> PTX.code_llvm(io, mod.kernel3, tt3; kernel=true, raw=true,
+                                            alias_classes=aliased_yz, invariant_loads=[1]))
+    @test !occursin("!invariant.load", ir_written)
+    ptx_written = sprint(io -> PTX.code_native(io, mod.kernel3, tt3; kernel=true,
+                                               alias_classes=aliased_yz, invariant_loads=[1]))
+    @test !occursin("ld.global.nc", ptx_written)
+
+    # cold exception thunks (both parameterless and parameterized, e.g. sqrt/DomainError)
+    # and TLS/pgcstack calls do not suppress invariant loads
+    tt_checked = Tuple{mod.Buffer, mod.Buffer, Bool}
+    ptx_checked = sprint(io -> PTX.code_native(io, mod.kernel_checked, tt_checked; kernel=true,
+                                               alias_classes=disjoint, invariant_loads=[2]))
+    @test occursin("ld.global.nc", ptx_checked)
+    ptx_param_throw = sprint(io -> PTX.code_native(io, mod.kernel_param_throw, tt_checked;
+                                                   kernel=true, alias_classes=disjoint,
+                                                   invariant_loads=[2]))
+    @test occursin("ld.global.nc", ptx_param_throw)
+
+    # soundness: an untracked global store inside a parameterless helper suppresses invariant loads
+    ir_untracked = sprint(io -> PTX.code_llvm(io, mod.kernel_untracked_write, tt_checked;
+                                              kernel=true, raw=true, dump_module=true,
+                                              alias_classes=disjoint, invariant_loads=[2]))
+    @test !occursin("ijl_apply_generic", ir_untracked)
+    @test occursin("store float 1.000000e+00", ir_untracked)
+    @test !occursin("!invariant.load", ir_untracked)
+
+    # soundness: a parameterized helper writing through a pointer argument suppresses invariant loads
+    tt_param_write = Tuple{mod.Buffer, mod.Buffer, Core.LLVMPtr{Float32,1}, Bool}
+    ir_param_write = sprint(io -> PTX.code_llvm(io, mod.kernel_param_write, tt_param_write;
+                                                kernel=true, raw=true, dump_module=true,
+                                                alias_classes=disjoint, invariant_loads=[2]))
+    @test !occursin("ijl_apply_generic", ir_param_write)
+    @test occursin("store float 1.000000e+00", ir_param_write)
+    @test !occursin("!invariant.load", ir_param_write)
+
+    # soundness: generic address space (AS 0) tagged accesses may alias an untracked AS 1 write
+    tt_generic = Tuple{mod.GenericBuffer, mod.GenericBuffer, Core.LLVMPtr{Float32,1}}
+    ir_generic = sprint(io -> PTX.code_llvm(io, mod.kernel_generic_untracked_as1, tt_generic;
+                                            kernel=true, raw=true,
+                                            alias_classes=disjoint, invariant_loads=[2]))
+    @test !occursin("ijl_apply_generic", ir_generic)
+    @test !occursin("!invariant.load", ir_generic)
 end
 
 @testset "calling convention" begin
