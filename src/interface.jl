@@ -711,7 +711,9 @@ kernel_argument_alias_classes(@nospecialize(job::CompilerJob)) = nothing
 
 # Whether loads from memory of an alias class that the kernel does not write to (see
 # `kernel_argument_alias_classes`) should be marked invariant, which lets back-ends use
-# non-coherent loads. Whether that pays off depends on the kernel and the hardware.
+# non-coherent loads. Returns `false` (none), `true` (every unwritten class), or an iterable
+# of alias class IDs eligible for `!invariant.load`. Whether that pays off depends on the
+# kernel, access pattern, and hardware.
 kernel_argument_invariant_loads(@nospecialize(job::CompilerJob)) = false
 
 # Does the target need to pass kernel arguments by value?

@@ -11,10 +11,10 @@ struct CompilerParams <: AbstractCompilerParams
     exception_sites::Bool
     opaque_strings::Bool
     alias_classes::Any
-    invariant_loads::Bool
+    invariant_loads::Any
     CompilerParams(patch::Bool=false, exception_sites::Bool=false,
                    opaque_strings::Bool=false, alias_classes=nothing,
-                   invariant_loads::Bool=false) =
+                   invariant_loads=false) =
         new(patch, exception_sites, opaque_strings, alias_classes, invariant_loads)
 end
 
@@ -86,7 +86,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     target_debuginfo::Bool=false,
                     patch::Bool=false,
                     exception_sites::Bool=false, opaque_strings::Bool=false,
-                    alias_classes=nothing, invariant_loads::Bool=false, kwargs...)
+                    alias_classes=nothing, invariant_loads=false, kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = PTXCompilerTarget(; cap, ptx, feature_set, backend,
