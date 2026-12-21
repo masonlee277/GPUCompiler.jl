@@ -2491,6 +2491,192 @@ end
     end
 end
 
+@testset "div.full (no-ftz), Markstein shared_recip, per-module lsr, and streaming mem" begin
+    @test hash(PTXCompilerTarget(cap=v"9.0", ftz=false)) !=
+          hash(PTXCompilerTarget(cap=v"9.0", ftz=true))
+    @test hash(PTXCompilerTarget(cap=v"9.0", prec_div=2)) !=
+          hash(PTXCompilerTarget(cap=v"9.0", prec_div=1))
+    @test hash(PTXCompilerTarget(cap=v"9.0", lsr=true)) !=
+          hash(PTXCompilerTarget(cap=v"9.0", lsr=false))
+    @test hash(PTXCompilerTarget(cap=v"9.0", shared_recip=:none)) !=
+          hash(PTXCompilerTarget(cap=v"9.0", shared_recip=:rcp_2nr_markstein))
+
+    mod = @eval module $(gensym())
+        using Core.Intrinsics: llvmcall
+        using LLVM.Interop: unsafe_load, unsafe_store!
+        struct Buf
+            ptr::Core.LLVMPtr{Float32,1}
+        end
+        @inline tidx() = ccall("llvm.nvvm.read.ptx.sreg.tid.x", llvmcall, Int32, ())
+        function safe_divide_kernel(out::Ptr{Float32}, a::Float32, b::Float32)
+            r = ifelse(b == 0.0f0, 0.0f0, a / b)
+            unsafe_store!(out, r)
+            return
+        end
+        function shared_div_kernel(o1::Ptr{Float32}, o2::Ptr{Float32}, o3::Ptr{Float32},
+                                   a1::Float32, a2::Float32, a3::Float32, d::Float32)
+            unsafe_store!(o1, a1 / d)
+            unsafe_store!(o2, a2 / d)
+            unsafe_store!(o3, a3 / d)
+            return
+        end
+        function stream_kernel(out::Buf, inp::Buf)
+            i = Int(tidx()) + 1
+            v = unsafe_load(inp.ptr, i, Val(4))
+            unsafe_store!(out.ptr, v * 2.0f0 + 1.0f0, i, Val(4))
+            return
+        end
+    end
+
+    # 1. div.full.f32 NEVER emits .ftz even when ftz=true (prevents 0/0 = NaN on subnormals)
+    if backend === :nvptx
+        ptx_df = sprint(io -> PTX.code_native(io, mod.safe_divide_kernel,
+                                              Tuple{Ptr{Float32},Float32,Float32};
+                                              backend, cap=v"9.0", ptx=v"8.0",
+                                              ftz=true, prec_div=1, kernel=true))
+        @test occursin("div.full.f32", ptx_df)
+        @test !occursin("div.full.ftz.f32", ptx_df)
+    end
+
+    # 2. VarBp_rcp2nr_markstein emits 1 shared rcp.approx.f32 (NO .ftz) + Markstein FMAs
+    ptx_mk = sprint(io -> PTX.code_native(io, mod.shared_div_kernel,
+                                          Tuple{Ptr{Float32},Ptr{Float32},Ptr{Float32},Float32,Float32,Float32,Float32};
+                                          backend, cap=v"9.0", ptx=v"8.0",
+                                          shared_recip=:rcp_2nr_markstein, kernel=true))
+    @test length(collect(eachmatch(r"rcp\.approx\.f32", ptx_mk))) == 1
+    @test !occursin("rcp.approx.ftz.f32", ptx_mk)
+    @test !occursin("div.rn.f32", ptx_mk)
+
+    # 3. Streaming stores (`st.global.L1::no_allocate.L2::cache_hint`) & L2::256B loads
+    if backend === :nvptx
+        ptx_st = sprint(io -> PTX.code_native(io, mod.stream_kernel,
+                                              Tuple{mod.Buf, mod.Buf};
+                                              backend, cap=v"9.0", ptx=v"8.0", kernel=true,
+                                              alias_classes=[(2, 0, 1), (3, 0, 2)],
+                                              invariant_loads=true,
+                                              streaming_stores=[1],
+                                              l2_256b_loads=[2]))
+        @test occursin("createpolicy.fractional.L2::evict_first.b64", ptx_st)
+        @test occursin("st.global.L1::no_allocate.L2::cache_hint", ptx_st)
+        @test occursin("ld.global.nc.L2::256B", ptx_st)
+
+        # 4. 32B alignment guard & WAW safety on sm_100 paired v8 streaming stores
+        LLVM.Context() do ctx
+            function _mk_pair_mod(align1::Int, with_waw::Bool)
+                waw_line = with_waw ? "  store float 0.0, float addrspace(1)* %q, align 4, !alias.scope !2\n" : ""
+                ir = """
+                define ptx_kernel void @k_pair(<4 x float> addrspace(1)* %p, float addrspace(1)* %q, <4 x float> %v1, <4 x float> %v2) {
+                entry:
+                  %p0 = getelementptr inbounds <4 x float>, <4 x float> addrspace(1)* %p, i64 0
+                  %p1 = getelementptr inbounds <4 x float>, <4 x float> addrspace(1)* %p, i64 1
+                  store <4 x float> %v1, <4 x float> addrspace(1)* %p0, align $align1, !alias.scope !2
+                $(waw_line)  store <4 x float> %v2, <4 x float> addrspace(1)* %p1, align 16, !alias.scope !2
+                  ret void
+                }
+                !0 = distinct !{!0, !"dom"}
+                !1 = distinct !{!1, !0, !"wo_scope"}
+                !2 = !{!1}
+                !gpu.writeonly_streaming_scopes = !{!3}
+                !3 = !{!"k_pair", i32 1, !"wo_scope"}
+                """
+                parse(LLVM.Module, ir)
+            end
+            function _mk_load_mod(align1::Int)
+                ir = """
+                declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+                define ptx_kernel void @k_ld(<4 x float> addrspace(1)* %p, float addrspace(1)* %out) {
+                entry:
+                  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+                  %tid64 = zext i32 %tid to i64
+                  %base = shl i64 %tid64, 1
+                  %p0 = getelementptr inbounds <4 x float>, <4 x float> addrspace(1)* %p, i64 %base
+                  %i1 = add i64 %base, 1
+                  %p1 = getelementptr inbounds <4 x float>, <4 x float> addrspace(1)* %p, i64 %i1
+                  %v0 = load <4 x float>, <4 x float> addrspace(1)* %p0, align $align1, !alias.scope !2, !invariant.load !4
+                  %v1 = load <4 x float>, <4 x float> addrspace(1)* %p1, align 16, !alias.scope !2, !invariant.load !4
+                  %e0 = extractelement <4 x float> %v0, i32 0
+                  %e1 = extractelement <4 x float> %v1, i32 0
+                  %s = fadd float %e0, %e1
+                  store float %s, float addrspace(1)* %out, align 4
+                  ret void
+                }
+                !0 = distinct !{!0, !"dom"}
+                !1 = distinct !{!1, !0, !"ro_scope"}
+                !2 = !{!1}
+                !gpu.readonly_l2_256b_scopes = !{!3}
+                !3 = !{!"k_ld", !"ro_scope"}
+                !4 = !{}
+                """
+                parse(LLVM.Module, ir)
+            end
+            src_dummy = GPUCompiler.methodinstance(typeof(mod.stream_kernel), Tuple{mod.Buf, mod.Buf}, Base.get_world_counter())
+            tgt100 = PTXCompilerTarget(; cap=v"10.0", ptx=v"8.8", backend=:nvptx)
+            job100 = CompilerJob(src_dummy, CompilerConfig(tgt100, PTX.CompilerParams(); kernel=true))
+
+            # align 16: MUST NOT pair into 32B v8/v4.b64 store (sm_100 trap guard)
+            m16 = _mk_pair_mod(16, false)
+            GPUCompiler.lower_ptx_streaming_mem!(job100, m16, m16.functions["k_pair"])
+            ir16 = string(m16)
+            @test !occursin(".v8.f32", ir16) && !occursin(".v4.b64", ir16)
+            @test occursin("st.global.L1::no_allocate.L2::cache_hint", ir16)
+            LLVM.verify(m16); dispose(m16)
+
+            # align 4 (< 16 for <4 x float>): MUST NOT lower to vector inline asm
+            m4 = _mk_pair_mod(4, false)
+            GPUCompiler.lower_ptx_streaming_mem!(job100, m4, m4.functions["k_pair"])
+            ir4 = string(m4)
+            @test occursin("store <4 x float> %v1", ir4)
+            LLVM.verify(m4); dispose(m4)
+
+            # align 32, clean: pairs into 32B store
+            m32 = _mk_pair_mod(32, false)
+            GPUCompiler.lower_ptx_streaming_mem!(job100, m32, m32.functions["k_pair"])
+            ir32 = string(m32)
+            @test occursin(".v8.f32", ir32) || occursin(".v4.b64", ir32)
+            LLVM.verify(m32); dispose(m32)
+
+            # align 32 with intervening same-scope store: MUST NOT reorder/pair (WAW guard)
+            mwaw = _mk_pair_mod(32, true)
+            GPUCompiler.lower_ptx_streaming_mem!(job100, mwaw, mwaw.functions["k_pair"])
+            irwaw = string(mwaw)
+            @test !occursin(".v8.f32", irwaw) && !occursin(".v4.b64", irwaw)
+            LLVM.verify(mwaw); dispose(mwaw)
+
+            # Paired L2::256B loads: align 16 must not pair, align 4 stays LLVM load, align 32 pairs
+            ml16 = _mk_load_mod(16)
+            GPUCompiler.lower_ptx_streaming_mem!(job100, ml16, ml16.functions["k_ld"])
+            irl16 = string(ml16)
+            @test !occursin(".v8.f32", irl16) && !occursin(".v4.b64", irl16)
+            @test occursin("ld.global.nc.L2::256B", irl16)
+            LLVM.verify(ml16); dispose(ml16)
+
+            ml4 = _mk_load_mod(4)
+            GPUCompiler.lower_ptx_streaming_mem!(job100, ml4, ml4.functions["k_ld"])
+            @test occursin("load <4 x float>", string(ml4))
+            LLVM.verify(ml4); dispose(ml4)
+
+            ml32 = _mk_load_mod(32)
+            GPUCompiler.lower_ptx_streaming_mem!(job100, ml32, ml32.functions["k_ld"])
+            irl32 = string(ml32)
+            @test occursin(".v8.f32", irl32) || occursin(".v4.b64", irl32)
+            LLVM.verify(ml32); dispose(ml32)
+        end
+
+        # 5. libLLVMGPU falls back cleanly to :nvptx when fma_contraction=false
+        mod_fma = @eval module $(gensym())
+            kernel(out::Ptr{Float32}, a::Float32, b::Float32, c::Float32) =
+                (unsafe_store!(out, a * b + c); return)
+        end
+        ptx_nofma = sprint(io -> PTX.code_native(io, mod_fma.kernel,
+                                                 Tuple{Ptr{Float32},Float32,Float32,Float32};
+                                                 backend=:llvmgpu, cap=v"9.0", ptx=v"8.0",
+                                                 fma_contraction=false, kernel=true))
+        @test occursin("mul.rn.f32", ptx_nofma)
+        @test occursin("add.rn.f32", ptx_nofma)
+        @test !occursin("fma.rn.f32", ptx_nofma)
+    end
+end
+
 end
 end # NVPTX in LLVM.backends()
 

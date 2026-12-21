@@ -6,6 +6,9 @@ const NVPTX_LLVM_Backend_jll =
 const NVVM =
     LazyModule("NVVM",
                UUID("423072a2-8eda-41a8-b560-ab106c23935b"))
+const LLVMGPU_jll =
+    LazyModule("LLVMGPU_jll",
+               UUID("a5c41ef1-0fc2-5e62-838b-0d6f5f7d5115"))
 
 
 ## target
@@ -44,15 +47,35 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     maxregs::Union{Nothing,Int} = nothing
 
     fastmath::Bool = Base.JLOptions().fast_math == 1
+    # Decoupled FP32 controls (independent of monolithic fastmath):
+    #   ftz:       flush f32 denormals to zero (0.5-ULP IEEE on all normal floats)
+    #   prec_div:  2 = IEEE div.rn.f32, 1 = div.full.f32 (NO .ftz, <=2 ULP), 0 = div.approx
+    #   prec_sqrt: true = IEEE sqrt.rn(.ftz).f32, false = sqrt.approx
+    ftz::Bool = fastmath
+    prec_div::Int = fastmath ? 0 : 2
+    prec_sqrt::Bool = !fastmath
 
     # may the back-end contract any multiply-add pair into a fused multiply-add, as nvcc
     # does? if not, only operations the IR marks contractable (`muladd`, `@fastmath`) are
     # fused, as on the CPU, so results can match the CPU's bit for bit.
     fma_contraction::Bool = true
 
+    # Per-module LoopStrengthReduce toggle (lsr=false avoids counter-productive Thomas loop unrolling)
+    lsr::Bool = true
+
+    # Shared-divisor reciprocal CSE pass:
+    #   :none                 - disabled (default)
+    #   :div_rn               - 1x IEEE `div.rn.f32(1.0, d)` + Kx fmul (same-BB count >= 2)
+    #   :rcp_2nr              - 1x branchless `rcp.approx.f32(d)` + 2x NR FMA + Kx fmul (0 FCHK)
+    #   :rcp_2nr_markstein    - 1x `rcp.approx.f32(d)` + 2x NR FMA + Kx Markstein residual FMA (0 FCHK)
+    #   :rcp_2nr_all          - `:rcp_2nr` across shared + single-use f32 fdivs
+    #   :rcp_2nr_markstein_all - `:rcp_2nr_markstein` across shared + single-use f32 fdivs
+    shared_recip::Symbol = :none
+
     # Middle-end optimization toggles (opt-in `inline_helpers` enables `cgscc(inline)` + `ADCEPass`)
     inline_helpers::Bool = false
     target_aware_tm::Bool = true
+    llvmgpu_mid_o3::Bool = true
 
     # can system-scope atomics be used? the ISA supports them from sm_60 on (which
     # `validate_ir` checks separately), but some platforms reject them, e.g. Pascal GPUs
@@ -77,9 +100,15 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.blocks_per_sm, h)
     h = hash(target.maxregs, h)
     h = hash(target.fastmath, h)
+    h = hash(target.ftz, h)
+    h = hash(target.prec_div, h)
+    h = hash(target.prec_sqrt, h)
     h = hash(target.fma_contraction, h)
+    h = hash(target.lsr, h)
+    h = hash(target.shared_recip, h)
     h = hash(target.inline_helpers, h)
     h = hash(target.target_aware_tm, h)
+    h = hash(target.llvmgpu_mid_o3, h)
     h = hash(target.system_atomics, h)
 
     h
@@ -156,13 +185,13 @@ end
 # align to 16 bytes before 1.12 (users may have to reject affected types, as kernel
 # argument layouts will differ between such hosts and the device).
 function llvm_datalayout(target::PTXCompilerTarget)
-    if target.backend === :nvptx
+    if target.backend === :nvptx || target.backend === :llvmgpu
         nvptx_datalayout()
     elseif target.backend === :nvvm
         Int === Int64 || error("The NVVM back-end only supports 64-bit hosts")
         nvvm_datalayout()
     else
-        error("PTXCompilerTarget.backend must be one of :nvptx, :nvvm; got $(repr(target.backend))")
+        error("PTXCompilerTarget.backend must be one of :nvptx, :nvvm, :llvmgpu; got $(repr(target.backend))")
     end
 end
 
@@ -212,6 +241,10 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.maxthreads !== nothing && print(io, ", maxthreads=$(job.config.target.maxthreads)")
     job.config.target.blocks_per_sm !== nothing && print(io, ", blocks_per_sm=$(job.config.target.blocks_per_sm)")
     job.config.target.maxregs !== nothing && print(io, ", maxregs=$(job.config.target.maxregs)")
+    job.config.target.ftz && !job.config.target.fastmath && print(io, ", ftz")
+    job.config.target.prec_div != (job.config.target.fastmath ? 0 : 2) && print(io, ", prec_div=$(job.config.target.prec_div)")
+    !job.config.target.lsr && print(io, ", lsr=false")
+    job.config.target.shared_recip !== :none && print(io, ", shared_recip=$(job.config.target.shared_recip)")
     job.config.target.fastmath && print(io, ", fast math enabled")
     job.config.target.fma_contraction || print(io, ", FMA contraction disabled")
 end
@@ -233,7 +266,7 @@ function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
     # flags that can collide when linked into the toplevel module.
     if job.config.toplevel
         mod.flags["nvvm-reflect-ftz", LLVM.ModuleFlagBehavior.Override] =
-            Metadata(ConstantInt(Int32(job.config.target.fastmath ? 1 : 0)))
+            Metadata(ConstantInt(Int32(job.config.target.ftz ? 1 : 0)))
     end
 
     # update calling convention
@@ -325,9 +358,10 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
     # from libdevice and the runtime also get the flags.
     if job.config.target.fastmath
         apply_fastmath!(mod)
-        # additionally request FTZ on f32: NVPTX' `useF32FTZ` reads
-        # `denormal-fp-math-f32` to pick the FTZ variants for
-        # fdiv/fsqrt/etc.
+    end
+    # Decoupled FTZ: allow IEEE 0.5-ULP normal-float FTZ (`div.rn.ftz.f32`)
+    # independently of monolithic `fastmath` algebraic reassociation.
+    if job.config.target.ftz
         for f in mod.functions
             isdeclaration(f) && continue
             push!(f.function_attributes,
@@ -401,15 +435,1228 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     # PTX has no atomics on the stack, and NVPTX doesn't legalize them
     lower_local_atomics!(mod)
 
+    target = job.config.target
     if job.config.kernel
         # functions that aren't inlined get a generic pointer to a parameter (`cvta.param`),
         # which NVPTX supports from sm_70 with PTX ISA 7.7
-        target = job.config.target
         calls = target.backend === :nvvm || (target.cap >= v"7.0" && target.ptx >= v"7.7")
         entry = read_byval_in_place!(job, mod, entry; calls)
     end
 
+    if target.shared_recip !== :none
+        # SharedDivisorRecipPass (branchless reciprocal CSE for multi-RHS tridiagonal
+        # sweeps & shared-divisor stencil limiters).
+        shared_divisor_recip!(mod, target.shared_recip)
+    end
+
+    if !target.fastmath && target.prec_div == 1 && target.backend !== :nvvm
+        # Always lower non-afn f32 fdiv to `div.full.f32` (NO `.ftz`!) on :nvptx/:llvmgpu
+        # so `setp.eq.f32` + `div.full.f32` never hits `0/0 = NaN` on subnormal inputs.
+        lower_fdiv_full!(mod, false)
+    end
+
+    if job.config.kernel
+        # Lower proven write-only streaming stores (`STG.E.NA desc[UR4]`, including native
+        # 256-bit `v4+v4 -> v8` coalescing on sm_100) and unit-stride read-only `L2::256B`
+        # loads (`LDG.E.LTC256B`) after all vectorization/unrolling.
+        lower_ptx_streaming_mem!(job, mod, entry)
+    end
+
     return entry
+end
+
+function _declare_pure_intrinsic!(mod::LLVM.Module, name::String, ft::LLVM.FunctionType)
+    get!(mod.functions, name) do
+        fn = LLVM.Function(mod, name, ft)
+        push!(fn.function_attributes, EnumAttribute("nounwind"))
+        if LLVM.version() >= v"16"
+            push!(fn.function_attributes, EnumAttribute("memory", LLVM.MemoryEffects(:none).data))
+        else
+            push!(fn.function_attributes, EnumAttribute("readnone"))
+        end
+        return fn
+    end
+end
+
+## SharedDivisorRecipPass (`0-ULP*` / `<=1-ULP` Branchless Tridiagonal Reciprocal)
+#
+# Detects same-BB (and SSA-dominated cross-BB) multiple `fdiv float` instructions sharing
+# the exact same divisor `d`.
+#
+# Supported modes:
+#   - `:div_rn`                : 1x IEEE `div.rn.f32(1.0, d)` + Kx fmul (count >= 2)
+#   - `:rcp_2nr`               : 1x `rcp.approx.f32(d)` (NO `.ftz`) + 2x NR FMA + Kx fmul
+#   - `:rcp_2nr_markstein`     : `:rcp_2nr` + 1 Markstein residual FMA per RHS
+#   - `:rcp_2nr_all`           : `:rcp_2nr` across shared + single-use f32 fdivs
+#   - `:rcp_2nr_markstein_all` : `:rcp_2nr_markstein` across shared + single-use f32 fdivs
+function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
+    mode === :none && return (n_groups=0, n_fdivs_rewritten=0)
+    mode in (:div_rn, :rcp_2nr, :rcp_2nr_markstein, :rcp_2nr_all, :rcp_2nr_markstein_all) ||
+        error("Unknown shared_recip mode: $(repr(mode))")
+
+    f32 = LLVM.FloatType()
+    one_f32 = ConstantFP(f32, 1.0f0)
+    use_rcp = mode !== :div_rn
+    use_markstein = mode === :rcp_2nr_markstein || mode === :rcp_2nr_markstein_all
+    include_single = mode === :rcp_2nr_all || mode === :rcp_2nr_markstein_all
+    min_uses = include_single ? 1 : 2
+
+    fma_ft = LLVM.FunctionType(f32, [f32, f32, f32])
+    rcp_ft = LLVM.FunctionType(f32, [f32])
+    fma_fn = use_rcp ? _declare_pure_intrinsic!(mod, "llvm.fma.f32", fma_ft) : nothing
+    # Use InlineAsm `rcp.approx.f32` (NO `.ftz`!) marked `nounwind memory(none)` so it lowers
+    # identically on ALL backends (`:nvvm`, `:llvmgpu`, `:nvptx`).
+    rcp_asm = use_rcp ? LLVM.InlineAsm(rcp_ft, "rcp.approx.f32 \$0, \$1;", "=f,f", false) : nothing
+
+    function emit_recip!(builder::IRBuilder, d::LLVM.Value, anchor::LLVM.Instruction)
+        position!(builder, LLVM.before(anchor))
+        if !use_rcp
+            r = fdiv!(builder, one_f32, d)
+            return r, nothing
+        else
+            r0 = call!(builder, rcp_ft, rcp_asm, [d])
+            _mark_call_readnone!(r0)
+            nd = fneg!(builder, d)
+            e1 = call!(builder, fma_ft, fma_fn, [nd, r0, one_f32])
+            r1 = call!(builder, fma_ft, fma_fn, [e1, r0, r0])
+            e2 = call!(builder, fma_ft, fma_fn, [nd, r1, one_f32])
+            r2 = call!(builder, fma_ft, fma_fn, [e2, r1, r1])
+            return r2, nd
+        end
+    end
+
+    function emit_quotient!(builder::IRBuilder, a::LLVM.Value, r::LLVM.Value,
+                            nd::Union{Nothing,LLVM.Value}, inst::LLVM.Instruction)
+        position!(builder, LLVM.before(inst))
+        if a isa LLVM.ConstantFP && convert(Float32, a) == 1.0f0
+            return r
+        end
+        q0 = fmul!(builder, a, r)
+        if use_markstein && nd !== nothing
+            rem = call!(builder, fma_ft, fma_fn, [nd, q0, a])
+            return call!(builder, fma_ft, fma_fn, [r, rem, q0])
+        end
+        return q0
+    end
+
+    n_groups = 0
+    n_rewritten = 0
+
+    @dispose builder=IRBuilder() begin
+        for f in mod.functions
+            isdeclaration(f) && continue
+            dom_recips = Dict{LLVM.Value, Tuple{LLVM.Value, Union{Nothing,LLVM.Value}}}()
+            def_bb_of(v) = v isa LLVM.Instruction ? LLVM.parent(v) : nothing
+
+            fn_denom_uses = Dict{LLVM.Value, Int}()
+            for bb in f.blocks, inst in bb.instructions
+                (inst isa LLVM.FDivInst && inst.value_type == f32 && !inst.fast_math.afn) || continue
+                d = inst.operands[2]
+                fn_denom_uses[d] = get(fn_denom_uses, d, 0) + 1
+            end
+
+            for bb in f.blocks
+                order = LLVM.Value[]
+                groups = Dict{LLVM.Value, Vector{LLVM.FDivInst}}()
+                for inst in bb.instructions
+                    (inst isa LLVM.FDivInst && inst.value_type == f32 && !inst.fast_math.afn) || continue
+                    d = inst.operands[2]
+                    if !haskey(groups, d)
+                        push!(order, d)
+                        groups[d] = LLVM.FDivInst[]
+                    end
+                    push!(groups[d], inst)
+                end
+
+                for d in order
+                    divs = groups[d]
+                    is_def_bb = (def_bb_of(d) == bb)
+                    total_uses = get(fn_denom_uses, d, length(divs))
+
+                    if haskey(dom_recips, d)
+                        r, nd = dom_recips[d]
+                        for inst in divs
+                            a = inst.operands[1]
+                            q = emit_quotient!(builder, a, r, nd, inst)
+                            replace_uses!(inst, q)
+                            erase!(inst)
+                            n_rewritten += 1
+                        end
+                        continue
+                    end
+
+                    eligible = (length(divs) >= min_uses) || (is_def_bb && total_uses >= min_uses)
+                    eligible || continue
+
+                    if !use_rcp && length(divs) == 1 && !is_def_bb
+                        continue
+                    end
+                    if !use_rcp && length(divs) == 1 && total_uses < 2
+                        continue
+                    end
+
+                    first_div = divs[1]
+                    if !use_rcp && first_div.operands[1] isa LLVM.ConstantFP &&
+                       convert(Float32, first_div.operands[1]) == 1.0f0
+                        r, nd = first_div, nothing
+                        start_idx = 2
+                    else
+                        r, nd = emit_recip!(builder, d, first_div)
+                        start_idx = 1
+                    end
+                    n_groups += 1
+                    if is_def_bb && total_uses > length(divs)
+                        dom_recips[d] = (r, nd)
+                    end
+                    for k in start_idx:length(divs)
+                        inst = divs[k]
+                        a = inst.operands[1]
+                        q = emit_quotient!(builder, a, r, nd, inst)
+                        replace_uses!(inst, q)
+                        erase!(inst)
+                        n_rewritten += 1
+                    end
+                end
+            end
+        end
+    end
+    return (n_groups=n_groups, n_fdivs_rewritten=n_rewritten)
+end
+
+function lower_fdiv_full!(mod::LLVM.Module, default_ftz::Bool=false)
+    f32 = LLVM.FloatType()
+    is_f32(T) = T == f32 || (T isa LLVM.VectorType && T.element_type == f32)
+    divisions = LLVM.FDivInst[]
+    for f in mod.functions, bb in f.blocks, inst in bb.instructions
+        inst isa LLVM.FDivInst || continue
+        is_f32(inst.value_type) || continue
+        inst.fast_math.afn && continue
+        push!(divisions, inst)
+    end
+    isempty(divisions) && return false
+
+    binary = LLVM.FunctionType(f32, [f32, f32])
+    # ALWAYS emit `llvm.nvvm.div.full` (WITHOUT `.ftz`!): pairing non-FTZ `setp.eq.f32`
+    # with `div.full.ftz.f32` produces `0/0 = NaN` on subnormals (`safe_divide(1f-42, 1f-42)`).
+    # `div.full.f32` scales subnormals by 2^24 with 0 extra regs, 0 FCHK, 0 BRA, and 0 NaN.
+    intr = _declare_pure_intrinsic!(mod, "llvm.nvvm.div.full", binary)
+    @dispose builder=IRBuilder() begin
+        for inst in divisions
+            lhs, rhs = inst.operands
+            position!(builder, LLVM.before(inst))
+            T = inst.value_type
+            replacement = if T isa LLVM.VectorType
+                vec = LLVM.UndefValue(T)
+                for i in 0:T.length-1
+                    idx = ConstantInt(Int32(i))
+                    a = extract_element!(builder, lhs, idx)
+                    b = extract_element!(builder, rhs, idx)
+                    q = call!(builder, binary, intr, [a, b])
+                    vec = insert_element!(builder, vec, q, idx)
+                end
+                vec
+            else
+                call!(builder, binary, intr, [lhs, rhs])
+            end
+            replace_uses!(inst, replacement)
+            erase!(inst)
+        end
+    end
+    return true
+end
+
+## Automated Write-Only Streaming Stores (`STG.E.NA desc[UR4]`) & `L2::256B` Read-Only Loads
+## (sm_100 `v4+v4 -> v8` 256-bit coalescer + optional f32x2 `b64` SLP pack)
+
+const STREAMING_PACK_F32X2 = Ref{Bool}(false)
+
+function _take_exported_scopes!(mod::LLVM.Module, md_name::String, entry_name::String)
+    scope_names = Set{String}()
+    caller_certified = false
+    if haskey(mod.metadata, md_name)
+        md = mod.metadata[md_name]
+        for node in md.operands
+            node isa LLVM.MDNode || continue
+            ops = collect(node.operands)
+            length(ops) >= 2 || continue
+            ops[1] isa LLVM.MDString && String(ops[1]) == entry_name || continue
+            start_idx = 2
+            if md_name == "gpu.writeonly_streaming_scopes" && length(ops) >= 3 &&
+               ops[2] isa LLVM.ConstantAsMetadata
+                cval = LLVM.Value(ops[2])
+                if cval isa ConstantInt
+                    caller_certified = convert(Int, cval) != 0
+                    start_idx = 3
+                end
+            end
+            for i in start_idx:length(ops)
+                ops[i] isa LLVM.MDString && push!(scope_names, String(ops[i]))
+            end
+        end
+        empty!(md.operands)
+    end
+    return scope_names, caller_certified
+end
+
+function _alias_scope_name(sc::LLVM.Metadata)
+    sc isa LLVM.MDNode || return nothing
+    for op in sc.operands
+        op isa LLVM.MDString && return String(op)
+    end
+    return nothing
+end
+
+function _inst_scope_names(inst::LLVM.Instruction)
+    md = LLVM.metadata(inst)
+    haskey(md, LLVM.MD_alias_scope) || return nothing
+    ops = collect(md[LLVM.MD_alias_scope].operands)
+    isempty(ops) && return nothing
+    names = String[]
+    for sc in ops
+        nm = _alias_scope_name(sc)
+        nm === nothing && return nothing
+        push!(names, nm)
+    end
+    return sort!(unique!(names))
+end
+
+function _inst_in_scopes(inst::LLVM.Instruction, allowed_scope_names::Set{String})
+    isempty(allowed_scope_names) && return false
+    names = _inst_scope_names(inst)
+    names === nothing && return false
+    return all(in(allowed_scope_names), names)
+end
+
+function _peel_index_const(val::LLVM.Value, scale::Int64=Int64(1), depth::Int=0)
+    depth > 10 && return val, Int64(0)
+    if val isa LLVM.ConstantInt
+        return nothing, convert(Int64, val) * scale
+    elseif val isa LLVM.ZExtInst || val isa LLVM.SExtInst || val isa LLVM.FreezeInst
+        b, c = _peel_index_const(val.operands[1], scale, depth + 1)
+        return b === nothing ? nothing : (b, LLVM.value_type(val)), c
+    elseif val isa LLVM.ShlInst && val.operands[2] isa LLVM.ConstantInt
+        sh = Int(convert(Int64, val.operands[2]))
+        if 0 <= sh <= 12
+            b, c = _peel_index_const(val.operands[1], scale << sh, depth + 1)
+            return b === nothing ? nothing : (:shl, b, sh), c
+        end
+    elseif val isa LLVM.MulInst && val.operands[2] isa LLVM.ConstantInt
+        m = convert(Int64, val.operands[2])
+        b, c = _peel_index_const(val.operands[1], scale * m, depth + 1)
+        return b === nothing ? nothing : (:mul, b, m), c
+    elseif val isa LLVM.AddInst
+        lhs, rhs = val.operands[1], val.operands[2]
+        if rhs isa LLVM.ConstantInt
+            b, c = _peel_index_const(lhs, scale, depth + 1)
+            return b, c + convert(Int64, rhs) * scale
+        elseif lhs isa LLVM.ConstantInt
+            b, c = _peel_index_const(rhs, scale, depth + 1)
+            return b, c + convert(Int64, lhs) * scale
+        end
+    elseif val isa LLVM.OrInst
+        lhs, rhs = val.operands[1], val.operands[2]
+        if rhs isa LLVM.ConstantInt
+            k = convert(Int64, rhs)
+            if k >= 0 && k < (Int64(1) << min(60, _known_trailing_zeros(lhs)))
+                b, c = _peel_index_const(lhs, scale, depth + 1)
+                return b, c + k * scale
+            end
+        elseif lhs isa LLVM.ConstantInt
+            k = convert(Int64, lhs)
+            if k >= 0 && k < (Int64(1) << min(60, _known_trailing_zeros(rhs)))
+                b, c = _peel_index_const(rhs, scale, depth + 1)
+                return b, c + k * scale
+            end
+        end
+    end
+    return val, Int64(0)
+end
+
+function _ptr_base_and_offset(ptr::LLVM.Value, dl::LLVM.DataLayout)
+    off = Int64(0)
+    cur = ptr
+    var_terms = Any[]
+    for _ in 1:16
+        if cur isa LLVM.BitCastInst || cur isa LLVM.AddrSpaceCastInst || cur isa LLVM.FreezeInst
+            cur = cur.operands[1]
+        elseif cur isa LLVM.GetElementPtrInst
+            co = LLVM.constant_offset(cur, dl)
+            if co !== nothing
+                off += Int64(co)
+                cur = cur.operands[1]
+            elseif length(cur.operands) == 2
+                elem_bytes = Int64(LLVM.abi_size(dl, LLVM.source_element_type(cur)))
+                idx_base, idx_c = _peel_index_const(cur.operands[2], elem_bytes)
+                off += idx_c
+                idx_base === nothing || push!(var_terms, (elem_bytes, idx_base))
+                cur = cur.operands[1]
+            else
+                break
+            end
+        else
+            break
+        end
+    end
+    key = isempty(var_terms) ? cur : (cur, Tuple(var_terms))
+    return key, off
+end
+
+function _known_trailing_zeros(val::LLVM.Value, depth::Int=0)::Int
+    depth > 12 && return 0
+    if val isa LLVM.ConstantInt
+        u = reinterpret(UInt64, convert(Int64, val))
+        return u == 0 ? 64 : trailing_zeros(u)
+    elseif val isa LLVM.ShlInst
+        rhs = val.operands[2]
+        rhs isa LLVM.ConstantInt || return 0
+        sh = Int(convert(Int64, rhs))
+        return 0 <= sh <= 60 ? min(64, _known_trailing_zeros(val.operands[1], depth + 1) + sh) : 0
+    elseif val isa LLVM.MulInst
+        lhs, rhs = val.operands[1], val.operands[2]
+        if rhs isa LLVM.ConstantInt
+            u = reinterpret(UInt64, convert(Int64, rhs))
+            return u == 0 ? 64 : min(64, _known_trailing_zeros(lhs, depth + 1) + trailing_zeros(u))
+        elseif lhs isa LLVM.ConstantInt
+            u = reinterpret(UInt64, convert(Int64, lhs))
+            return u == 0 ? 64 : min(64, _known_trailing_zeros(rhs, depth + 1) + trailing_zeros(u))
+        end
+    elseif val isa LLVM.AddInst || val isa LLVM.SubInst || val isa LLVM.OrInst
+        return min(_known_trailing_zeros(val.operands[1], depth + 1),
+                   _known_trailing_zeros(val.operands[2], depth + 1))
+    elseif val isa LLVM.ZExtInst || val isa LLVM.SExtInst || val isa LLVM.FreezeInst
+        return _known_trailing_zeros(val.operands[1], depth + 1)
+    end
+    return 0
+end
+
+function _known_upper_bound(val::LLVM.Value, depth::Int=0)::Union{Nothing,Int64}
+    depth > 12 && return nothing
+    if val isa LLVM.ConstantInt
+        c = convert(Int64, val)
+        return c >= 0 ? c + 1 : nothing
+    elseif val isa LLVM.CallInst
+        best = nothing
+        for u in LLVM.uses(val)
+            cmp = u.user
+            cmp isa LLVM.ICmpInst || continue
+            LLVM.predicate(cmp) == LLVM.API.LLVMIntULT || continue
+            cmp.operands[1] == val && cmp.operands[2] isa LLVM.ConstantInt || continue
+            is_assumed = false
+            for cu in LLVM.uses(cmp)
+                ass = cu.user
+                if ass isa LLVM.CallInst && ass.called_operand isa LLVM.Function &&
+                   ass.called_operand.name == "llvm.assume"
+                    is_assumed = true
+                    break
+                end
+            end
+            if is_assumed
+                c = convert(Int64, cmp.operands[2])
+                if c > 0
+                    best = best === nothing ? c : min(best, c)
+                end
+            end
+        end
+        best !== nothing && return best
+        md = LLVM.metadata(val)
+        if haskey(md, LLVM.MD_range)
+            ops = collect(md[LLVM.MD_range].operands)
+            if length(ops) == 2 && ops[1] isa LLVM.ConstantAsMetadata && ops[2] isa LLVM.ConstantAsMetadata
+                lo_v = LLVM.Value(ops[1])
+                hi_v = LLVM.Value(ops[2])
+                if lo_v isa LLVM.ConstantInt && hi_v isa LLVM.ConstantInt
+                    lo = convert(Int64, lo_v); hi = convert(Int64, hi_v)
+                    (lo >= 0 && hi > lo) && return hi
+                end
+            end
+        end
+        return nothing
+    elseif val isa LLVM.ShlInst
+        rhs = val.operands[2]
+        rhs isa LLVM.ConstantInt || return nothing
+        sh = Int(convert(Int64, rhs))
+        (0 <= sh <= 20) || return nothing
+        ub = _known_upper_bound(val.operands[1], depth + 1)
+        return ub === nothing ? nothing : (ub << sh)
+    elseif val isa LLVM.MulInst
+        lhs, rhs = val.operands[1], val.operands[2]
+        if rhs isa LLVM.ConstantInt
+            c = convert(Int64, rhs)
+            c > 0 || return nothing
+            ub = _known_upper_bound(lhs, depth + 1)
+            return ub === nothing ? nothing : ub * c
+        elseif lhs isa LLVM.ConstantInt
+            c = convert(Int64, lhs)
+            c > 0 || return nothing
+            ub = _known_upper_bound(rhs, depth + 1)
+            return ub === nothing ? nothing : ub * c
+        end
+    elseif val isa LLVM.AndInst
+        lhs, rhs = val.operands[1], val.operands[2]
+        if rhs isa LLVM.ConstantInt
+            m = convert(Int64, rhs)
+            return m >= 0 ? m + 1 : nothing
+        elseif lhs isa LLVM.ConstantInt
+            m = convert(Int64, lhs)
+            return m >= 0 ? m + 1 : nothing
+        end
+    elseif val isa LLVM.ZExtInst || val isa LLVM.FreezeInst
+        return _known_upper_bound(val.operands[1], depth + 1)
+    end
+    return nothing
+end
+
+function _tidx_byte_stride(val::LLVM.Value, dl::LLVM.DataLayout,
+                           cache::Dict{LLVM.Value,Any}=Dict{LLVM.Value,Any}())
+    cached = get(cache, val, :miss)
+    cached === :pending && return :pending
+    cached !== :miss && return cached
+    cache[val] = :pending
+    res = _tidx_byte_stride_impl(val, dl, cache)
+    if res === :pending
+        delete!(cache, val)
+    else
+        cache[val] = res
+    end
+    return res
+end
+
+function _tidx_byte_stride_impl(val::LLVM.Value, dl::LLVM.DataLayout, cache::Dict{LLVM.Value,Any})
+    if val isa LLVM.Constant || val isa LLVM.Argument
+        return 0
+    elseif val isa LLVM.CallInst
+        callee = val.called_operand
+        callee isa LLVM.Function || return nothing
+        name = callee.name
+        if name == "llvm.nvvm.read.ptx.sreg.tid.x"
+            return 1
+        elseif startswith(name, "llvm.nvvm.read.ptx.sreg.tid.") ||
+               startswith(name, "llvm.nvvm.read.ptx.sreg.ctaid.") ||
+               startswith(name, "llvm.nvvm.read.ptx.sreg.ntid.") ||
+               startswith(name, "llvm.nvvm.read.ptx.sreg.nctaid.") ||
+               startswith(name, "llvm.nvvm.read.ptx.sreg.laneid")
+            return 0
+        end
+        return nothing
+    elseif val isa LLVM.ZExtInst || val isa LLVM.SExtInst || val isa LLVM.TruncInst ||
+           val isa LLVM.BitCastInst || val isa LLVM.AddrSpaceCastInst ||
+           val isa LLVM.PtrToIntInst || val isa LLVM.IntToPtrInst ||
+           val isa LLVM.FreezeInst || val isa LLVM.ExtractValueInst
+        return _tidx_byte_stride(val.operands[1], dl, cache)
+    elseif val isa LLVM.AddInst || val isa LLVM.SubInst
+        a = _tidx_byte_stride(val.operands[1], dl, cache)
+        b = _tidx_byte_stride(val.operands[2], dl, cache)
+        if a === :pending && b == 0
+            return :pending
+        elseif b === :pending && a == 0 && val isa LLVM.AddInst
+            return :pending
+        end
+        (a isa Int && b isa Int) || return nothing
+        return val isa LLVM.AddInst ? a + b : a - b
+    elseif val isa LLVM.OrInst
+        lhs, rhs = val.operands[1], val.operands[2]
+        a = _tidx_byte_stride(lhs, dl, cache)
+        b = _tidx_byte_stride(rhs, dl, cache)
+        (a == 0 && b == 0) && return 0
+        if a isa Int && a != 0 && rhs isa LLVM.ConstantInt
+            c = Int(convert(Int64, rhs))
+            low = abs(a) & -abs(a)
+            return (0 <= c < low) ? a : nothing
+        elseif b isa Int && b != 0 && lhs isa LLVM.ConstantInt
+            c = Int(convert(Int64, lhs))
+            low = abs(b) & -abs(b)
+            return (0 <= c < low) ? b : nothing
+        elseif a == 0 && b isa Int && b != 0
+            tz = _known_trailing_zeros(lhs)
+            ub = _known_upper_bound(rhs)
+            if tz > 0 && ub !== nothing && ub <= (Int64(1) << min(60, tz))
+                return b
+            end
+        elseif b == 0 && a isa Int && a != 0
+            tz = _known_trailing_zeros(rhs)
+            ub = _known_upper_bound(lhs)
+            if tz > 0 && ub !== nothing && ub <= (Int64(1) << min(60, tz))
+                return a
+            end
+        end
+        return nothing
+    elseif val isa LLVM.MulInst
+        lhs, rhs = val.operands[1], val.operands[2]
+        a = _tidx_byte_stride(lhs, dl, cache)
+        b = _tidx_byte_stride(rhs, dl, cache)
+        (a == 0 && b == 0) && return 0
+        if a isa Int && a != 0 && rhs isa LLVM.ConstantInt
+            return a * Int(convert(Int64, rhs))
+        elseif b isa Int && b != 0 && lhs isa LLVM.ConstantInt
+            return b * Int(convert(Int64, lhs))
+        end
+        return nothing
+    elseif val isa LLVM.ShlInst
+        lhs, rhs = val.operands[1], val.operands[2]
+        a = _tidx_byte_stride(lhs, dl, cache)
+        a == 0 && return 0
+        if a isa Int && rhs isa LLVM.ConstantInt
+            sh = Int(convert(Int64, rhs))
+            return 0 <= sh <= 20 ? (a << sh) : nothing
+        end
+        return nothing
+    elseif val isa LLVM.GetElementPtrInst
+        base = _tidx_byte_stride(val.operands[1], dl, cache)
+        nops = length(val.operands)
+        if base === :pending
+            for op_i in 2:nops
+                _tidx_byte_stride(val.operands[op_i], dl, cache) == 0 || return nothing
+            end
+            return :pending
+        end
+        base isa Int || return nothing
+        if nops == 2
+            idx_s = _tidx_byte_stride(val.operands[2], dl, cache)
+            idx_s isa Int || return nothing
+            elem_ty = LLVM.source_element_type(val)
+            elem_bytes = Int(LLVM.abi_size(dl, elem_ty))
+            return base + idx_s * elem_bytes
+        else
+            ty = LLVM.source_element_type(val)
+            stride = base
+            for op_i in 2:nops
+                idx_val = val.operands[op_i]
+                idx_s = _tidx_byte_stride(idx_val, dl, cache)
+                idx_s isa Int || return nothing
+                if op_i == 2
+                    stride += idx_s * Int(LLVM.abi_size(dl, ty))
+                elseif ty isa LLVM.ArrayType
+                    ty = ty.element_type
+                    stride += idx_s * Int(LLVM.abi_size(dl, ty))
+                elseif ty isa LLVM.VectorType
+                    ty = ty.element_type
+                    stride += idx_s * Int(LLVM.abi_size(dl, ty))
+                elseif ty isa LLVM.StructType
+                    idx_s == 0 || return nothing
+                    idx_val isa LLVM.ConstantInt || return nothing
+                    ty = ty.elements[Int(convert(Int64, idx_val)) + 1]
+                else
+                    return nothing
+                end
+            end
+            return stride
+        end
+    elseif val isa LLVM.PHIInst
+        agreed = :pending
+        for (inc_val, _) in val.incoming
+            s = _tidx_byte_stride(inc_val, dl, cache)
+            s === :pending && continue
+            s isa Int || return nothing
+            if agreed === :pending
+                agreed = s
+            elseif agreed != s
+                return nothing
+            end
+        end
+        return agreed
+    elseif val isa LLVM.SelectInst
+        a = _tidx_byte_stride(val.operands[2], dl, cache)
+        b = _tidx_byte_stride(val.operands[3], dl, cache)
+        (a isa Int && b isa Int && a == b) ? a : nothing
+    elseif val isa LLVM.LoadInst
+        ptr = val.operands[1]
+        as = LLVM.addrspace(ptr.value_type)
+        if as == 101 || ptr isa LLVM.Argument
+            return 0
+        end
+        cur = ptr
+        for _ in 1:16
+            if cur isa LLVM.Argument
+                return 0
+            elseif cur isa LLVM.GetElementPtrInst || cur isa LLVM.BitCastInst ||
+                   cur isa LLVM.AddrSpaceCastInst
+                cur = cur.operands[1]
+            else
+                break
+            end
+        end
+        return nothing
+    end
+    return nothing
+end
+
+function _ptx_mem_type_info(T::LLVMType, cap::VersionNumber, ptx::VersionNumber)
+    f32 = LLVM.FloatType()
+    f64 = LLVM.DoubleType()
+    i32 = LLVM.Int32Type()
+    i64 = LLVM.Int64Type()
+    if T == f32
+        return (".f32", "f", 1, f32, false)
+    elseif T == i32
+        return (".b32", "r", 1, i32, false)
+    elseif T == f64
+        return (".f64", "d", 1, f64, false)
+    elseif T == i64
+        return (".b64", "l", 1, i64, false)
+    elseif T isa LLVM.VectorType
+        el = T.element_type
+        len = Int(T.length)
+        if len == 2 && el == f32
+            return (".v2.f32", "f", 2, f32, false)
+        elseif len == 2 && el == i32
+            return (".v2.b32", "r", 2, i32, false)
+        elseif len == 4 && el == f32
+            return (".v4.f32", "f", 4, f32, false)
+        elseif len == 4 && el == i32
+            return (".v4.b32", "r", 4, i32, false)
+        elseif len == 2 && el == f64
+            return (".v2.f64", "d", 2, f64, false)
+        elseif len == 2 && el == i64
+            return (".v2.b64", "l", 2, i64, false)
+        elseif len == 8 && (el == f32 || el == i32)
+            suf = el == f32 ? ".v8.f32" : ".v8.b32"
+            con = el == f32 ? "f" : "r"
+            native_v8 = (cap >= v"10.0" && ptx >= v"8.8")
+            return (suf, con, 8, el, !native_v8)
+        elseif len == 4 && (el == f64 || el == i64)
+            suf = el == f64 ? ".v4.f64" : ".v4.b64"
+            con = el == f64 ? "d" : "l"
+            native_v8 = (cap >= v"10.0" && ptx >= v"8.8")
+            return (suf, con, 4, el, !native_v8)
+        end
+    end
+    return nothing
+end
+
+function _copy_alias_md!(dst::LLVM.Instruction, src::LLVM.Instruction)
+    src_md = LLVM.metadata(src)
+    dst_md = LLVM.metadata(dst)
+    for kind in (LLVM.MD_alias_scope, LLVM.MD_noalias)
+        if haskey(src_md, kind)
+            dst_md[kind] = src_md[kind]
+        end
+    end
+    dst.debug_location = src.debug_location
+    return dst
+end
+
+function _mark_call_readonly!(c::LLVM.CallInst)
+    push!(c.function_attributes, EnumAttribute("nounwind"))
+    if LLVM.version() >= v"16"
+        push!(c.function_attributes, EnumAttribute("memory", LLVM.MemoryEffects(:read).data))
+    else
+        push!(c.function_attributes, EnumAttribute("readonly"))
+    end
+    return c
+end
+
+function _mark_call_readnone!(c::LLVM.CallInst)
+    push!(c.function_attributes, EnumAttribute("nounwind"))
+    if LLVM.version() >= v"16"
+        push!(c.function_attributes, EnumAttribute("memory", LLVM.MemoryEffects(:none).data))
+    else
+        push!(c.function_attributes, EnumAttribute("readnone"))
+    end
+    return c
+end
+
+function _emit_f32x2_packed_store!(builder::IRBuilder, addr_i64::LLVM.Value,
+                                   lanes::Vector{LLVM.Value}, pol_ef::LLVM.Value,
+                                   src_inst::LLVM.Instruction)
+    i64 = LLVM.Int64Type()
+    void_ty = LLVM.VoidType()
+    v2f32 = LLVM.VectorType(LLVM.FloatType(), 2)
+    npairs = length(lanes) ÷ 2
+    pairs = LLVM.Value[]
+    for p in 1:npairs
+        v = LLVM.UndefValue(v2f32)
+        v = insert_element!(builder, v, lanes[2p - 1], ConstantInt(Int32(0)))
+        v = insert_element!(builder, v, lanes[2p],     ConstantInt(Int32(1)))
+        push!(pairs, bitcast!(builder, v, i64))
+    end
+    suf = npairs == 4 ? ".v4.b64" : (npairs == 2 ? ".v2.b64" : ".b64")
+    if npairs == 1
+        asm_str = "st.global.L1::no_allocate.L2::cache_hint.b64 [\$0], \$1, \$2;"
+        ft = LLVM.FunctionType(void_ty, [i64, i64, i64])
+        ia = LLVM.InlineAsm(ft, asm_str, "l,l,l", true)
+        c = call!(builder, ft, ia, [addr_i64, pairs[1], pol_ef])
+    else
+        reg_list = join(["\$$k" for k in 1:npairs], ", ")
+        pol_idx = npairs + 1
+        asm_str = "st.global.L1::no_allocate.L2::cache_hint$(suf) [\$0], {$(reg_list)}, \$$(pol_idx);"
+        cons = "l," * join(fill("l", npairs), ",") * ",l"
+        ft = LLVM.FunctionType(void_ty, LLVMType[i64, fill(i64, npairs)..., i64])
+        ia = LLVM.InlineAsm(ft, asm_str, cons, true)
+        c = call!(builder, ft, ia, LLVM.Value[addr_i64, pairs..., pol_ef])
+    end
+    _copy_alias_md!(c, src_inst)
+    return c
+end
+
+function _emit_f32x2_packed_load!(builder::IRBuilder, addr_i64::LLVM.Value,
+                                  nlanes::Int, nc::String, src_inst::LLVM.Instruction)
+    i64 = LLVM.Int64Type()
+    v2f32 = LLVM.VectorType(LLVM.FloatType(), 2)
+    npairs = nlanes ÷ 2
+    suf = npairs == 4 ? ".v4.b64" : (npairs == 2 ? ".v2.b64" : ".b64")
+    lanes = LLVM.Value[]
+    if npairs == 1
+        asm_str = "ld.global$(nc).L2::256B.b64 \$0, [\$1];"
+        ft = LLVM.FunctionType(i64, [i64])
+        ia = LLVM.InlineAsm(ft, asm_str, "=l,l", false)
+        c = call!(builder, ft, ia, [addr_i64])
+        _mark_call_readonly!(c)
+        _copy_alias_md!(c, src_inst)
+        v2 = bitcast!(builder, c, v2f32)
+        push!(lanes, extract_element!(builder, v2, ConstantInt(Int32(0))))
+        push!(lanes, extract_element!(builder, v2, ConstantInt(Int32(1))))
+    else
+        ret_struct = LLVM.StructType(fill(i64, npairs))
+        reg_list = join(["\$$(k - 1)" for k in 1:npairs], ", ")
+        asm_str = "ld.global$(nc).L2::256B$(suf) {$(reg_list)}, [\$$(npairs)];"
+        cons = join(fill("=l", npairs), ",") * ",l"
+        ft = LLVM.FunctionType(ret_struct, [i64])
+        ia = LLVM.InlineAsm(ft, asm_str, cons, false)
+        c = call!(builder, ft, ia, [addr_i64])
+        _mark_call_readonly!(c)
+        _copy_alias_md!(c, src_inst)
+        for p in 1:npairs
+            raw = extract_value!(builder, c, p - 1)
+            v2 = bitcast!(builder, raw, v2f32)
+            push!(lanes, extract_element!(builder, v2, ConstantInt(Int32(0))))
+            push!(lanes, extract_element!(builder, v2, ConstantInt(Int32(1))))
+        end
+    end
+    return lanes
+end
+
+function lower_ptx_streaming_mem!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
+                                  mod::LLVM.Module, entry::LLVM.Function)
+    target = job.config.target
+    cap = target.cap
+    ptx = target.ptx
+    native_v8 = (cap >= v"10.0" && ptx >= v"8.8")
+    pack_f32x2 = STREAMING_PACK_F32X2[] || (target.backend === :llvmgpu && cap >= v"10.0")
+
+    wo_scopes, caller_certified = _take_exported_scopes!(mod, "gpu.writeonly_streaming_scopes", entry.name)
+    ro_scopes, _                = _take_exported_scopes!(mod, "gpu.readonly_l2_256b_scopes", entry.name)
+
+    changed = false
+    dl = mod.datalayout
+
+    # --- Part A: Write-Only Streaming Stores (`st.global.L1::no_allocate.L2::cache_hint`) ---
+    stride_cache = Dict{LLVM.Value,Any}()
+    if !isempty(wo_scopes) && cap >= v"8.0" && ptx >= v"7.4"
+        stores = LLVM.StoreInst[]
+        for bb in entry.blocks, inst in bb.instructions
+            inst isa LLVM.StoreInst || continue
+            (inst.volatile || LLVM.isatomic(inst)) && continue
+            ptr = inst.operands[2]
+            LLVM.addrspace(ptr.value_type) == 1 || continue
+            _inst_in_scopes(inst, wo_scopes) || continue
+            (caller_certified || inst.alignment >= 32) || continue
+            val_ty = inst.operands[1].value_type
+            info = _ptx_mem_type_info(val_ty, cap, ptx)
+            info === nothing && continue
+            _, _, nlanes, _, split_half = info
+            store_bytes = Int(LLVM.abi_size(dl, val_ty))
+            if nlanes > 1
+                req_align = split_half ? 16 : min(store_bytes, 32)
+                inst.alignment >= req_align || continue
+            end
+            if store_bytes < 16
+                s = _tidx_byte_stride(ptr, dl, stride_cache)
+                if s isa Int && abs(s) > store_bytes
+                    continue
+                end
+            end
+            push!(stores, inst)
+        end
+
+        if !isempty(stores)
+            i64 = LLVM.Int64Type()
+            void_ty = LLVM.VoidType()
+
+            paired_stores = Dict{LLVM.StoreInst, LLVM.StoreInst}()
+            consumed_high = Set{LLVM.StoreInst}()
+            if native_v8
+                inst_pos = Dict{LLVM.Instruction, Int}()
+                for bb in entry.blocks
+                    for (idx, ins) in enumerate(bb.instructions)
+                        inst_pos[ins] = idx
+                    end
+                end
+                by_bb = Dict{LLVM.BasicBlock, Vector{LLVM.StoreInst}}()
+                for st in stores
+                    push!(get!(by_bb, LLVM.parent(st), LLVM.StoreInst[]), st)
+                end
+                for (bb, bb_stores) in by_bb
+                    meta = [(st, _ptr_base_and_offset(st.operands[2], dl)...,
+                             st.operands[1].value_type, _inst_scope_names(st)) for st in bb_stores]
+                    for i in 1:length(meta)
+                        st1, b1, off1, ty1, sc1 = meta[i]
+                        st1 in consumed_high && continue
+                        haskey(paired_stores, st1) && continue
+                        Int(LLVM.abi_size(dl, ty1)) == 16 || continue
+                        st1.alignment >= 32 || continue
+                        (off1 & 31) == 0 || continue
+                        for j in 1:length(meta)
+                            i == j && continue
+                            st2, b2, off2, ty2, sc2 = meta[j]
+                            st2 in consumed_high && continue
+                            haskey(paired_stores, st2) && continue
+                            b1 == b2 && ty1 == ty2 && sc1 == sc2 && off2 == off1 + 16 || continue
+                            p1, p2 = inst_pos[st1], inst_pos[st2]
+                            lo_p, hi_p = min(p1, p2), max(p1, p2)
+                            safe = true
+                            for (k, ins) in enumerate(bb.instructions)
+                                (lo_p < k < hi_p) || continue
+                                if ins isa LLVM.StoreInst || ins isa LLVM.LoadInst
+                                    ins_sc = _inst_scope_names(ins)
+                                    if ins_sc === nothing || any(in(sc1), ins_sc)
+                                        safe = false
+                                        break
+                                    end
+                                elseif ins isa LLVM.FenceInst || ins isa LLVM.AtomicRMWInst ||
+                                   ins isa LLVM.AtomicCmpXchgInst ||
+                                   (ins isa LLVM.CallInst && !startswith(
+                                       (ins.called_operand isa LLVM.Function ? ins.called_operand.name : ""),
+                                       "llvm.assume") &&
+                                    (LLVM.effective_memory_effects(ins) & _argument_memory_mask()).access != :none)
+                                    safe = false
+                                    break
+                                end
+                            end
+                            safe || continue
+                            paired_stores[st1] = st2
+                            push!(consumed_high, st2)
+                            break
+                        end
+                    end
+                end
+            end
+
+            @dispose builder=IRBuilder() begin
+                entry_bb = first(entry.blocks)
+                insert_pt = first(entry_bb.instructions)
+                for inst in entry_bb.instructions
+                    if !(inst isa LLVM.AllocaInst)
+                        insert_pt = inst
+                        break
+                    end
+                end
+                position!(builder, LLVM.before(insert_pt))
+                pol_ft = LLVM.FunctionType(i64, LLVMType[])
+                pol_asm = LLVM.InlineAsm(pol_ft,
+                                         "createpolicy.fractional.L2::evict_first.b64 \$0, 1.0;",
+                                         "=l", false)
+                pol_ef = call!(builder, pol_ft, pol_asm, LLVM.Value[])
+                _mark_call_readnone!(pol_ef)
+
+                inst_pos = Dict{LLVM.Instruction, Int}()
+                for bb in entry.blocks
+                    for (idx, ins) in enumerate(bb.instructions)
+                        inst_pos[ins] = idx
+                    end
+                end
+
+                for st in stores
+                    st in consumed_high && continue
+                    if haskey(paired_stores, st)
+                        st_hi = paired_stores[st]
+                        val_lo = st.operands[1]
+                        val_hi = st_hi.operands[1]
+                        ptr_lo = st.operands[2]
+                        val_ty = val_lo.value_type
+                        el = val_ty.element_type
+                        half_n = Int(val_ty.length)
+                        nlanes = 2 * half_n
+                        anchor = inst_pos[st] >= inst_pos[st_hi] ? st : st_hi
+                        position!(builder, LLVM.before(anchor))
+                        addr_i64 = ptrtoint!(builder, ptr_lo, i64)
+                        lanes = LLVM.Value[]
+                        for k in 1:half_n
+                            push!(lanes, extract_element!(builder, val_lo, ConstantInt(Int32(k - 1))))
+                        end
+                        for k in 1:half_n
+                            push!(lanes, extract_element!(builder, val_hi, ConstantInt(Int32(k - 1))))
+                        end
+                        if pack_f32x2 && el == LLVM.FloatType() && nlanes == 8
+                            _emit_f32x2_packed_store!(builder, addr_i64, lanes, pol_ef, st)
+                        else
+                            suf = el == LLVM.FloatType()  ? ".v8.f32" :
+                                  el == LLVM.Int32Type()  ? ".v8.b32" :
+                                  el == LLVM.DoubleType() ? ".v4.f64" : ".v4.b64"
+                            con = el == LLVM.FloatType()  ? "f" :
+                                  el == LLVM.Int32Type()  ? "r" :
+                                  el == LLVM.DoubleType() ? "d" : "l"
+                            reg_list = join(["\$$k" for k in 1:nlanes], ", ")
+                            pol_idx = nlanes + 1
+                            asm_str = "st.global.L1::no_allocate.L2::cache_hint$(suf) [\$0], {$(reg_list)}, \$$(pol_idx);"
+                            cons = "l," * join(fill(con, nlanes), ",") * ",l"
+                            ft = LLVM.FunctionType(void_ty, LLVMType[i64, fill(el, nlanes)..., i64])
+                            ia = LLVM.InlineAsm(ft, asm_str, cons, true)
+                            c = call!(builder, ft, ia, LLVM.Value[addr_i64, lanes..., pol_ef])
+                            _copy_alias_md!(c, st)
+                        end
+                        erase!(st)
+                        erase!(st_hi)
+                        changed = true
+                        continue
+                    end
+
+                    val = st.operands[1]
+                    ptr = st.operands[2]
+                    val_ty = val.value_type
+                    suf, con, nlanes, lane_ty, split_half = _ptx_mem_type_info(val_ty, cap, ptx)
+
+                    position!(builder, LLVM.before(st))
+                    addr_i64 = ptrtoint!(builder, ptr, i64)
+
+                    if nlanes == 1
+                        asm_str = "st.global.L1::no_allocate.L2::cache_hint$(suf) [\$0], \$1, \$2;"
+                        ft = LLVM.FunctionType(void_ty, [i64, lane_ty, i64])
+                        ia = LLVM.InlineAsm(ft, asm_str, "l,$(con),l", true)
+                        c = call!(builder, ft, ia, [addr_i64, val, pol_ef])
+                        _copy_alias_md!(c, st)
+                    elseif !split_half
+                        lanes = LLVM.Value[extract_element!(builder, val, ConstantInt(Int32(k - 1)))
+                                           for k in 1:nlanes]
+                        if pack_f32x2 && lane_ty == LLVM.FloatType() && nlanes in (2, 4, 8)
+                            _emit_f32x2_packed_store!(builder, addr_i64, lanes, pol_ef, st)
+                        else
+                            reg_list = join(["\$$k" for k in 1:nlanes], ", ")
+                            pol_idx = nlanes + 1
+                            asm_str = "st.global.L1::no_allocate.L2::cache_hint$(suf) [\$0], {$(reg_list)}, \$$(pol_idx);"
+                            cons = "l," * join(fill(con, nlanes), ",") * ",l"
+                            ft = LLVM.FunctionType(void_ty, LLVMType[i64, fill(lane_ty, nlanes)..., i64])
+                            ia = LLVM.InlineAsm(ft, asm_str, cons, true)
+                            c = call!(builder, ft, ia, LLVM.Value[addr_i64, lanes..., pol_ef])
+                            _copy_alias_md!(c, st)
+                        end
+                    else
+                        half = nlanes ÷ 2
+                        half_suf = half == 4 ? (lane_ty == LLVM.FloatType() ? ".v4.f32" : ".v4.b32") :
+                                               (lane_ty == LLVM.DoubleType() ? ".v2.f64" : ".v2.b64")
+                        reg_list = join(["\$$k" for k in 1:half], ", ")
+                        pol_idx = half + 1
+                        cons = "l," * join(fill(con, half), ",") * ",l"
+                        ft = LLVM.FunctionType(void_ty, LLVMType[i64, fill(lane_ty, half)..., i64])
+                        for part in 0:1
+                            lanes = LLVM.Value[extract_element!(builder, val, ConstantInt(Int32(part * half + k - 1)))
+                                               for k in 1:half]
+                            off_str = part == 0 ? "[\$0]" : "[\$0+16]"
+                            asm_str = "st.global.L1::no_allocate.L2::cache_hint$(half_suf) $(off_str), {$(reg_list)}, \$$(pol_idx);"
+                            ia = LLVM.InlineAsm(ft, asm_str, cons, true)
+                            c = call!(builder, ft, ia, LLVM.Value[addr_i64, lanes..., pol_ef])
+                            _copy_alias_md!(c, st)
+                        end
+                    end
+                    erase!(st)
+                    changed = true
+                end
+            end
+        end
+    end
+
+    # --- Part B: Unit-Stride Read-Only `L2::256B` Loads (`ld.global[.nc].L2::256B`) ---
+    if !isempty(ro_scopes) && cap >= v"9.0" && ptx >= v"7.4"
+        loads = LLVM.LoadInst[]
+        for bb in entry.blocks, inst in bb.instructions
+            inst isa LLVM.LoadInst || continue
+            (inst.volatile || LLVM.isatomic(inst)) && continue
+            ptr = inst.operands[1]
+            LLVM.addrspace(ptr.value_type) == 1 || continue
+            _inst_in_scopes(inst, ro_scopes) || continue
+            val_ty = inst.value_type
+            info = _ptx_mem_type_info(val_ty, cap, ptx)
+            info === nothing && continue
+            _, _, nlanes, _, split_half = info
+            load_bytes = Int(LLVM.abi_size(dl, val_ty))
+            if nlanes > 1
+                req_align = split_half ? 16 : min(load_bytes, 32)
+                inst.alignment >= req_align || continue
+            end
+            s = _tidx_byte_stride(ptr, dl, stride_cache)
+            (s isa Int && (abs(s) == load_bytes ||
+                           (load_bytes in (8, 16) && abs(s) == 2 * load_bytes))) || continue
+            push!(loads, inst)
+        end
+
+        if !isempty(loads)
+            i64 = LLVM.Int64Type()
+
+            paired_loads = Dict{LLVM.LoadInst, LLVM.LoadInst}()
+            consumed_high_ld = Set{LLVM.LoadInst}()
+            if native_v8
+                inst_pos = Dict{LLVM.Instruction, Int}()
+                for bb in entry.blocks
+                    for (idx, ins) in enumerate(bb.instructions)
+                        inst_pos[ins] = idx
+                    end
+                end
+                by_bb = Dict{LLVM.BasicBlock, Vector{LLVM.LoadInst}}()
+                for ld in loads
+                    push!(get!(by_bb, LLVM.parent(ld), LLVM.LoadInst[]), ld)
+                end
+                for (bb, bb_loads) in by_bb
+                    meta = [(ld, _ptr_base_and_offset(ld.operands[1], dl)...,
+                             ld.value_type, _inst_scope_names(ld),
+                             haskey(LLVM.metadata(ld), LLVM.MD_invariant_load)) for ld in bb_loads]
+                    for i in 1:length(meta)
+                        ld1, b1, off1, ty1, sc1, inv1 = meta[i]
+                        ld1 in consumed_high_ld && continue
+                        haskey(paired_loads, ld1) && continue
+                        Int(LLVM.abi_size(dl, ty1)) == 16 || continue
+                        ld1.alignment >= 32 || continue
+                        (off1 & 31) == 0 || continue
+                        for j in 1:length(meta)
+                            i == j && continue
+                            ld2, b2, off2, ty2, sc2, inv2 = meta[j]
+                            ld2 in consumed_high_ld && continue
+                            haskey(paired_loads, ld2) && continue
+                            b1 == b2 && ty1 == ty2 && sc1 == sc2 && inv1 == inv2 && off2 == off1 + 16 || continue
+                            ptr_lo = ld1.operands[1]
+                            if inst_pos[ld2] < inst_pos[ld1]
+                                if ptr_lo isa LLVM.Instruction && LLVM.parent(ptr_lo) == bb &&
+                                   inst_pos[ptr_lo] >= inst_pos[ld2]
+                                    continue
+                                end
+                            end
+                            paired_loads[ld1] = ld2
+                            push!(consumed_high_ld, ld2)
+                            break
+                        end
+                    end
+                end
+            end
+
+            inst_pos = Dict{LLVM.Instruction, Int}()
+            for bb in entry.blocks
+                for (idx, ins) in enumerate(bb.instructions)
+                    inst_pos[ins] = idx
+                end
+            end
+
+            @dispose builder=IRBuilder() begin
+                for ld in loads
+                    ld in consumed_high_ld && continue
+                    if haskey(paired_loads, ld)
+                        ld_hi = paired_loads[ld]
+                        ptr_lo = ld.operands[1]
+                        val_ty = ld.value_type
+                        el = val_ty.element_type
+                        half_n = Int(val_ty.length)
+                        nlanes = 2 * half_n
+                        is_inv = haskey(LLVM.metadata(ld), LLVM.MD_invariant_load)
+                        nc = is_inv ? ".nc" : ""
+                        anchor = inst_pos[ld] <= inst_pos[ld_hi] ? ld : ld_hi
+                        position!(builder, LLVM.before(anchor))
+                        addr_i64 = ptrtoint!(builder, ptr_lo, i64)
+
+                        lanes = if pack_f32x2 && el == LLVM.FloatType() && nlanes == 8
+                            _emit_f32x2_packed_load!(builder, addr_i64, 8, nc, ld)
+                        else
+                            suf = el == LLVM.FloatType()  ? ".v8.f32" :
+                                  el == LLVM.Int32Type()  ? ".v8.b32" :
+                                  el == LLVM.DoubleType() ? ".v4.f64" : ".v4.b64"
+                            con = el == LLVM.FloatType()  ? "f" :
+                                  el == LLVM.Int32Type()  ? "r" :
+                                  el == LLVM.DoubleType() ? "d" : "l"
+                            ret_struct = LLVM.StructType(fill(el, nlanes))
+                            reg_list = join(["\$$(k - 1)" for k in 1:nlanes], ", ")
+                            asm_str = "ld.global$(nc).L2::256B$(suf) {$(reg_list)}, [\$$(nlanes)];"
+                            cons = join(fill("=$(con)", nlanes), ",") * ",l"
+                            ft = LLVM.FunctionType(ret_struct, [i64])
+                            ia = LLVM.InlineAsm(ft, asm_str, cons, false)
+                            c = call!(builder, ft, ia, [addr_i64])
+                            _mark_call_readonly!(c)
+                            _copy_alias_md!(c, ld)
+                            LLVM.Value[extract_value!(builder, c, k - 1) for k in 1:nlanes]
+                        end
+
+                        vec_lo = LLVM.UndefValue(val_ty)
+                        vec_hi = LLVM.UndefValue(val_ty)
+                        for k in 1:half_n
+                            vec_lo = insert_element!(builder, vec_lo, lanes[k],          ConstantInt(Int32(k - 1)))
+                            vec_hi = insert_element!(builder, vec_hi, lanes[half_n + k], ConstantInt(Int32(k - 1)))
+                        end
+                        replace_uses!(ld, vec_lo)
+                        replace_uses!(ld_hi, vec_hi)
+                        erase!(ld)
+                        erase!(ld_hi)
+                        changed = true
+                        continue
+                    end
+
+                    ptr = ld.operands[1]
+                    val_ty = ld.value_type
+                    suf, con, nlanes, lane_ty, split_half = _ptx_mem_type_info(val_ty, cap, ptx)
+                    is_inv = haskey(LLVM.metadata(ld), LLVM.MD_invariant_load)
+                    nc = is_inv ? ".nc" : ""
+
+                    position!(builder, LLVM.before(ld))
+                    addr_i64 = ptrtoint!(builder, ptr, i64)
+
+                    if nlanes == 1
+                        asm_str = "ld.global$(nc).L2::256B$(suf) \$0, [\$1];"
+                        ft = LLVM.FunctionType(lane_ty, [i64])
+                        ia = LLVM.InlineAsm(ft, asm_str, "=$(con),l", false)
+                        c = call!(builder, ft, ia, [addr_i64])
+                        _mark_call_readonly!(c)
+                        _copy_alias_md!(c, ld)
+                        replace_uses!(ld, c)
+                    elseif !split_half
+                        if pack_f32x2 && lane_ty == LLVM.FloatType() && nlanes in (2, 4, 8)
+                            lanes = _emit_f32x2_packed_load!(builder, addr_i64, nlanes, nc, ld)
+                            vec = LLVM.UndefValue(val_ty)
+                            for k in 1:nlanes
+                                vec = insert_element!(builder, vec, lanes[k], ConstantInt(Int32(k - 1)))
+                            end
+                            replace_uses!(ld, vec)
+                        else
+                            ret_struct = LLVM.StructType(fill(lane_ty, nlanes))
+                            reg_list = join(["\$$(k - 1)" for k in 1:nlanes], ", ")
+                            asm_str = "ld.global$(nc).L2::256B$(suf) {$(reg_list)}, [\$$(nlanes)];"
+                            cons = join(fill("=$(con)", nlanes), ",") * ",l"
+                            ft = LLVM.FunctionType(ret_struct, [i64])
+                            ia = LLVM.InlineAsm(ft, asm_str, cons, false)
+                            c = call!(builder, ft, ia, [addr_i64])
+                            _mark_call_readonly!(c)
+                            _copy_alias_md!(c, ld)
+                            vec = LLVM.UndefValue(val_ty)
+                            for k in 1:nlanes
+                                el = extract_value!(builder, c, k - 1)
+                                vec = insert_element!(builder, vec, el, ConstantInt(Int32(k - 1)))
+                            end
+                            replace_uses!(ld, vec)
+                        end
+                    else
+                        half = nlanes ÷ 2
+                        half_suf = half == 4 ? (lane_ty == LLVM.FloatType() ? ".v4.f32" : ".v4.b32") :
+                                               (lane_ty == LLVM.DoubleType() ? ".v2.f64" : ".v2.b64")
+                        ret_struct = LLVM.StructType(fill(lane_ty, half))
+                        reg_list = join(["\$$(k - 1)" for k in 1:half], ", ")
+                        cons = join(fill("=$(con)", half), ",") * ",l"
+                        ft = LLVM.FunctionType(ret_struct, [i64])
+                        vec = LLVM.UndefValue(val_ty)
+                        for part in 0:1
+                            off_str = part == 0 ? "[\$$(half)]" : "[\$$(half)+16]"
+                            asm_str = "ld.global$(nc).L2::256B$(half_suf) {$(reg_list)}, $(off_str);"
+                            ia = LLVM.InlineAsm(ft, asm_str, cons, false)
+                            c = call!(builder, ft, ia, [addr_i64])
+                            _mark_call_readonly!(c)
+                            _copy_alias_md!(c, ld)
+                            for k in 1:half
+                                el = extract_value!(builder, c, k - 1)
+                                vec = insert_element!(builder, vec, el, ConstantInt(Int32(part * half + k - 1)))
+                            end
+                        end
+                        replace_uses!(ld, vec)
+                    end
+                    erase!(ld)
+                    changed = true
+                end
+            end
+        end
+    end
+
+    return changed
 end
 
 # mirrors `NVPTXCompileOptions` from libnvptx.h
@@ -423,6 +1670,195 @@ struct NVPTXCompileOptions
     verbose::Cint
 end
 
+const LLVMGPU_LIB_PATH = Ref{String}("")
+const LLVMGPU_HANDLE = Ref{Ptr{Cvoid}}(C_NULL)
+const LLVMGPU_LOCK = ReentrantLock()
+const LLVMGPU_CL_INITIALIZED = Ref{Bool}(false)
+
+function _find_llvmgpu_path()::Union{Nothing,String}
+    if haskey(ENV, "GPUCOMPILER_LIBLLVMGPU_PATH")
+        p = strip(ENV["GPUCOMPILER_LIBLLVMGPU_PATH"])
+        return (!isempty(p) && isfile(p)) ? String(p) : nothing
+    end
+    p = LLVMGPU_LIB_PATH[]
+    if !isempty(p) && isfile(p)
+        return p
+    end
+    if isavailable(LLVMGPU_jll) && Base.invokelatest(LLVMGPU_jll.is_available)
+        jll_path = try
+            Base.invokelatest(() -> LLVMGPU_jll.libLLVMGPU_path)
+        catch
+            try
+                Base.invokelatest(() -> LLVMGPU_jll.libLLVMGPU)
+            catch
+                nothing
+            end
+        end
+        if jll_path isa AbstractString && isfile(jll_path)
+            return String(jll_path)
+        end
+    end
+    libname = "libLLVMGPU." * Libdl.dlext
+    for depot in Base.DEPOT_PATH
+        art_root = joinpath(depot, "artifacts")
+        isdir(art_root) || continue
+        for entry in readdir(art_root)
+            for subdir in ("lib", "bin")
+                cand = joinpath(art_root, entry, subdir, libname)
+                isfile(cand) && return cand
+            end
+        end
+    end
+    return nothing
+end
+
+function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path())
+    h = LLVMGPU_HANDLE[]
+    h != C_NULL && return h
+    Base.@lock LLVMGPU_LOCK begin
+        h = LLVMGPU_HANDLE[]
+        h != C_NULL && return h
+        (path !== nothing && isfile(path)) ||
+            error("libLLVMGPU shared library not found; set ENV[\"GPUCOMPILER_LIBLLVMGPU_PATH\"] or load LLVMGPU_jll.")
+        h = Libdl.dlopen(path, Libdl.RTLD_LAZY | Libdl.RTLD_LOCAL)
+        for sym in (:LLVMInitializeNVPTXTargetInfo, :LLVMInitializeNVPTXTarget,
+                    :LLVMInitializeNVPTXTargetMC, :LLVMInitializeNVPTXAsmPrinter)
+            ccall(Libdl.dlsym(h, sym), Cvoid, ())
+        end
+        # Disable legacy CodeGen LSR once on this RTLD_LOCAL library handle so
+        # `LLVMTargetMachineEmitToMemoryBuffer` never forces LSR globally; per-module
+        # `PassBuilder` (`LLVMRunPasses`) then controls `loop-reduce` strictly per job!
+        argv = String["llvmgpu", "-nvptx-fma-level=2", "-disable-lsr"]
+        cargs = [Base.unsafe_convert(Cstring, s) for s in argv]
+        err_ref = Ref{Cstring}(C_NULL)
+        fn = Libdl.dlsym(h, :LLVMParseCommandLineOptionsWithError; throw_error=false)
+        GC.@preserve argv cargs begin
+            if fn !== nothing
+                ccall(fn, Cint, (Cint, Ptr{Cstring}, Cstring, Ref{Cstring}),
+                      length(cargs), pointer(cargs), C_NULL, err_ref)
+                if err_ref[] != C_NULL
+                    ccall(Libdl.dlsym(h, :LLVMDisposeMessage), Cvoid, (Cstring,), err_ref[])
+                end
+            else
+                ccall(Libdl.dlsym(h, :LLVMParseCommandLineOptions), Cvoid,
+                      (Cint, Ptr{Cstring}, Cstring), length(cargs), pointer(cargs), C_NULL)
+            end
+        end
+        LLVMGPU_CL_INITIALIZED[] = true
+        LLVMGPU_HANDLE[] = h
+        return h
+    end
+end
+
+# Compile LLVM bitcode through external `libLLVMGPU` with a target-aware TargetMachine
+# and strictly per-module PassBuilder LSR control (zero process-global `cl::opt` poisoning).
+function llvmgpu_codegen(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
+                         mod::LLVM.Module;
+                         passes::Union{Nothing,String}=nothing,
+                         dump_ir_path::Union{Nothing,String}=nothing)
+    path = _find_llvmgpu_path()
+    h = _ensure_llvmgpu(path)
+    if job.config.debug_level == 0
+        LLVM.strip_debuginfo!(mod)
+    end
+    bc = bitcode(mod)
+    target = job.config.target
+    triple = llvm_triple(target)
+    cpu = cpu_name(target)
+    features = "+ptx$(target.ptx.major)$(target.ptx.minor)"
+    eff_passes = if passes !== nothing
+        passes
+    elseif !target.lsr
+        ""
+    else
+        target.llvmgpu_mid_o3 ? "default<O3>,function(loop(loop-reduce))" :
+                                "function(loop(loop-reduce))"
+    end
+
+    Base.@lock LLVMGPU_LOCK begin
+        ctx = ccall(Libdl.dlsym(h, :LLVMContextCreate), Ptr{Cvoid}, ())
+        mod23 = Ref{Ptr{Cvoid}}(C_NULL)
+        tm = C_NULL
+        pb_opts = C_NULL
+        out_buf = Ref{Ptr{Cvoid}}(C_NULL)
+        try
+            in_buf = GC.@preserve bc begin
+                ccall(Libdl.dlsym(h, :LLVMCreateMemoryBufferWithMemoryRange),
+                      Ptr{Cvoid}, (Ptr{UInt8}, Csize_t, Cstring, Cint),
+                      pointer(bc), Csize_t(length(bc)), "gpucompiler.bc", Cint(0))
+            end
+            status = try
+                ccall(Libdl.dlsym(h, :LLVMParseBitcodeInContext2),
+                      Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ref{Ptr{Cvoid}}),
+                      ctx, in_buf, mod23)
+            finally
+                ccall(Libdl.dlsym(h, :LLVMDisposeMemoryBuffer), Cvoid, (Ptr{Cvoid},), in_buf)
+            end
+            status == 0 || error("libLLVMGPU failed to parse bitcode")
+
+            tref = Ref{Ptr{Cvoid}}(C_NULL)
+            errmsg = Ref{Cstring}(C_NULL)
+            st = ccall(Libdl.dlsym(h, :LLVMGetTargetFromTriple),
+                       Cint, (Cstring, Ref{Ptr{Cvoid}}, Ref{Cstring}),
+                       triple, tref, errmsg)
+            if st != 0
+                msg = errmsg[] != C_NULL ? unsafe_string(errmsg[]) : "unknown"
+                errmsg[] != C_NULL && ccall(Libdl.dlsym(h, :LLVMDisposeMessage), Cvoid, (Cstring,), errmsg[])
+                error("libLLVMGPU LLVMGetTargetFromTriple($triple) failed: $msg")
+            end
+
+            tm = ccall(Libdl.dlsym(h, :LLVMCreateTargetMachine),
+                       Ptr{Cvoid}, (Ptr{Cvoid}, Cstring, Cstring, Cstring, Cint, Cint, Cint),
+                       tref[], triple, cpu, features, Cint(3), Cint(0), Cint(0))
+            tm != C_NULL || error("libLLVMGPU failed to create TargetMachine($triple, $cpu, $features)")
+
+            if !isempty(eff_passes)
+                pb_opts = ccall(Libdl.dlsym(h, :LLVMCreatePassBuilderOptions), Ptr{Cvoid}, ())
+                err = ccall(Libdl.dlsym(h, :LLVMRunPasses),
+                            Ptr{Cvoid}, (Ptr{Cvoid}, Cstring, Ptr{Cvoid}, Ptr{Cvoid}),
+                            mod23[], eff_passes, tm, pb_opts)
+                if err != C_NULL
+                    msg_c = ccall(Libdl.dlsym(h, :LLVMGetErrorMessage), Cstring, (Ptr{Cvoid},), err)
+                    msg = unsafe_string(msg_c)
+                    ccall(Libdl.dlsym(h, :LLVMDisposeErrorMessage), Cvoid, (Cstring,), msg_c)
+                    error("libLLVMGPU LLVMRunPasses($eff_passes) failed: $msg")
+                end
+            end
+
+            if dump_ir_path !== nothing
+                ir_c = ccall(Libdl.dlsym(h, :LLVMPrintModuleToString), Cstring, (Ptr{Cvoid},), mod23[])
+                try
+                    open(dump_ir_path, "w") do io
+                        write(io, unsafe_string(ir_c))
+                    end
+                finally
+                    ccall(Libdl.dlsym(h, :LLVMDisposeMessage), Cvoid, (Cstring,), ir_c)
+                end
+            end
+
+            errmsg[] = C_NULL
+            st2 = ccall(Libdl.dlsym(h, :LLVMTargetMachineEmitToMemoryBuffer),
+                        Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cint, Ref{Cstring}, Ref{Ptr{Cvoid}}),
+                        tm, mod23[], Cint(0), errmsg, out_buf)
+            if st2 != 0
+                msg = errmsg[] != C_NULL ? unsafe_string(errmsg[]) : "unknown"
+                errmsg[] != C_NULL && ccall(Libdl.dlsym(h, :LLVMDisposeMessage), Cvoid, (Cstring,), errmsg[])
+                error("libLLVMGPU EmitToMemoryBuffer($cpu, $features) failed: $msg")
+            end
+
+            ptr = ccall(Libdl.dlsym(h, :LLVMGetBufferStart), Ptr{UInt8}, (Ptr{Cvoid},), out_buf[])
+            len = ccall(Libdl.dlsym(h, :LLVMGetBufferSize), Csize_t, (Ptr{Cvoid},), out_buf[])
+            return unsafe_string(ptr, Int(len))
+        finally
+            out_buf[] != C_NULL && ccall(Libdl.dlsym(h, :LLVMDisposeMemoryBuffer), Cvoid, (Ptr{Cvoid},), out_buf[])
+            pb_opts != C_NULL && ccall(Libdl.dlsym(h, :LLVMDisposePassBuilderOptions), Cvoid, (Ptr{Cvoid},), pb_opts)
+            tm != C_NULL && ccall(Libdl.dlsym(h, :LLVMDisposeTargetMachine), Cvoid, (Ptr{Cvoid},), tm)
+            mod23[] != C_NULL && ccall(Libdl.dlsym(h, :LLVMDisposeModule), Cvoid, (Ptr{Cvoid},), mod23[])
+            ctx != C_NULL && ccall(Libdl.dlsym(h, :LLVMContextDispose), Cvoid, (Ptr{Cvoid},), ctx)
+        end
+    end
+end
+
 @unlocked function mcgen(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                          mod::LLVM.Module, format=LLVM.CodeGenFileType.Assembly)
     target = job.config.target
@@ -433,8 +1869,17 @@ end
         return String(nvvm_codegen(job, mod; lto=false))
     end
     if format != LLVM.CodeGenFileType.Assembly
-        error("""The NVPTX back-end only emits PTX assembly;
+        error("""The NVPTX/LLVMGPU back-end only emits PTX assembly;
                  object code (LTO-IR) requires the NVVM back-end (`backend=:nvvm`).""")
+    end
+    if target.backend === :llvmgpu
+        if !target.fma_contraction
+            @debug "libLLVMGPU back-end does not support per-job `fma_contraction=false`; falling back to :nvptx back-end."
+        elseif _find_llvmgpu_path() !== nothing
+            return llvmgpu_codegen(job, mod)
+        else
+            @warn "libLLVMGPU shared library not found (set ENV[\"GPUCOMPILER_LIBLLVMGPU_PATH\"] or load LLVMGPU_jll); falling back to :nvptx back-end." maxlog=1
+        end
     end
 
     if !isavailable(NVPTX_LLVM_Backend_jll) || !Base.invokelatest(NVPTX_LLVM_Backend_jll.is_available)
@@ -474,7 +1919,7 @@ function nvvm_options(@nospecialize(job::CompilerJob{PTXCompilerTarget}))
 
     # libNVVM reads bitcode from LLVM 7 for older architectures, unless `-nvvm-latest`
     # selects its current LLVM, which Blackwell and later use by default
-    options = ["-arch=$arch"]
+    options = ["-arch=$arch", "-opt=3"]
     reader = NVVM.llvm_version(arch)
     if reader === nothing
         error("libNVVM does not support $arch.")
@@ -486,10 +1931,15 @@ function nvvm_options(@nospecialize(job::CompilerJob{PTXCompilerTarget}))
     # never be passed here: libNVVM keeps them for the rest of the process, so they would
     # leak into the compilation of every later job.
 
-    # libNVVM only flushes f32 denormals, as fast math does, when asked to for the whole
-    # module (approximate division and square roots are selected by `lower_approx_math!`)
+    # Decoupled FP32 flags: ftz, prec_div, prec_sqrt independently of fastmath.
+    if target.ftz
+        push!(options, "-ftz=1")
+    end
     if target.fastmath
-        append!(options, ["-ftz=1", "-prec-div=0", "-prec-sqrt=0"])
+        append!(options, ["-prec-div=0", "-prec-sqrt=0"])
+    else
+        push!(options, target.prec_div <= 1 ? "-prec-div=0" : "-prec-div=1")
+        push!(options, target.prec_sqrt ? "-prec-sqrt=1" : "-prec-sqrt=0")
     end
     target.fma_contraction || push!(options, "-fma=0")
 
@@ -506,8 +1956,12 @@ end
 
 function nvvm_codegen(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLVM.Module;
                       lto::Bool)
+    target = job.config.target
     if job.config.optimize && job.config.opt_level >= 1
-        optimize_nvvm!(mod)
+        optimize_nvvm!(mod, target)
+    end
+    if job.config.debug_level == 0
+        LLVM.strip_debuginfo!(mod)
     end
     legalize_nvvm!(mod; lto)
     options, arch = nvvm_options(job)
@@ -553,7 +2007,9 @@ end
 # can move many instructions into the join after a branch (e.g. an inlined `sin` with a slow
 # path), keeping their operands live across both paths, and raise register use enough that
 # launches of large blocks that work with NVPTX fail.
-function optimize_nvvm!(mod::LLVM.Module)
+function optimize_nvvm!(mod::LLVM.Module, target::PTXCompilerTarget=PTXCompilerTarget(cap=v"7.0"))
+    # Selective LSR: skip on loop-carried vertical tridiagonal sweeps (`lsr=false`)
+    target.lsr || return mod
     @dispose pb=PassBuilder() begin
         add!(pb, FunctionPassManager()) do fpm
             add!(fpm, LoopPassManager()) do lpm
@@ -1059,10 +2515,8 @@ function ptx_rsqrt_fast!(mod::LLVM.Module)
 
     # declare intrinsics by name so LLVM keeps the exact non-overloaded names;
     # LLVM.Intrinsic + type params would mangle to *.f64, unrecognized by NVPTX.
-    fns = mod.functions
-    declare(name, ft) = get!(() -> LLVM.Function(mod, name, ft), fns, name)
     f64_ft = LLVM.FunctionType(f64, [f64])
-    rsqrt_f64 = declare("llvm.nvvm.rsqrt.approx.d", f64_ft)
+    rsqrt_f64 = _declare_pure_intrinsic!(mod, "llvm.nvvm.rsqrt.approx.d", f64_ft)
 
     @dispose builder=IRBuilder() begin
         for (fdiv, sqrt_call) in to_replace
@@ -1104,12 +2558,10 @@ function ptx_fdiv_fast!(mod::LLVM.Module)
     end
     isempty(to_replace) && return false
 
-    fns = mod.functions
-    declare(name, ft) = get!(() -> LLVM.Function(mod, name, ft), fns, name)
     f64_ft1 = LLVM.FunctionType(f64, [f64])
-    rcp_f64 = declare("llvm.nvvm.rcp.approx.ftz.d", f64_ft1)
+    rcp_f64 = _declare_pure_intrinsic!(mod, "llvm.nvvm.rcp.approx.ftz.d", f64_ft1)
     fma_ft  = LLVM.FunctionType(f64, [f64, f64, f64])
-    fma_f64 = declare("llvm.fma.f64", fma_ft)
+    fma_f64 = _declare_pure_intrinsic!(mod, "llvm.fma.f64", fma_ft)
     one_f64 = ConstantFP(f64, 1.0)
 
     @dispose builder=IRBuilder() begin
@@ -1155,11 +2607,9 @@ function ptx_fsqrt_fast!(mod::LLVM.Module)
     end
     isempty(to_replace) && return false
 
-    fns = mod.functions
-    declare(name, ft) = get!(() -> LLVM.Function(mod, name, ft), fns, name)
     f64_ft = LLVM.FunctionType(f64, [f64])
-    rcp_f64   = declare("llvm.nvvm.rcp.approx.ftz.d", f64_ft)
-    rsqrt_f64 = declare("llvm.nvvm.rsqrt.approx.d",   f64_ft)
+    rcp_f64   = _declare_pure_intrinsic!(mod, "llvm.nvvm.rcp.approx.ftz.d", f64_ft)
+    rsqrt_f64 = _declare_pure_intrinsic!(mod, "llvm.nvvm.rsqrt.approx.d",   f64_ft)
 
     @dispose builder=IRBuilder() begin
         for inst in to_replace
@@ -1203,8 +2653,7 @@ function lower_approx_math!(mod::LLVM.Module)
     end
     isempty(divisions) && isempty(square_roots) && return false
 
-    fns = mod.functions
-    declare(name, ft) = get!(() -> LLVM.Function(mod, name, ft), fns, name)
+    declare(name, ft) = _declare_pure_intrinsic!(mod, name, ft)
     unary = LLVM.FunctionType(f32, [f32])
     binary = LLVM.FunctionType(f32, [f32, f32])
     @dispose builder=IRBuilder() begin
