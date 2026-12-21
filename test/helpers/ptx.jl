@@ -82,6 +82,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     feature_set=:baseline,
                     minthreads=nothing, maxthreads=nothing,
                     blocks_per_sm=nothing, maxregs=nothing,
+                    clustersize=nothing,
                     fastmath=false, fma_contraction=true, system_atomics=true,
                     target_debuginfo::Bool=false,
                     patch::Bool=false,
@@ -91,6 +92,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = PTXCompilerTarget(; cap, ptx, feature_set, backend,
                                  minthreads, maxthreads, blocks_per_sm, maxregs,
+                                 clustersize,
                                  fastmath, fma_contraction, system_atomics,
                                  # `debuginfo` is the reflection keyword (`code_llvm`)
                                  debuginfo=target_debuginfo)
