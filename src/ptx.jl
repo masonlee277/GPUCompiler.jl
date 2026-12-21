@@ -13,7 +13,30 @@ const LLVMGPU_jll =
 
 ## target
 
-export PTXCompilerTarget
+export PTXCompilerTarget, CGridConstant, grid_constant_pointer
+
+"""
+    CGridConstant{T}
+
+Wrapper marking a CUDA kernel parameter as `__grid_constant__` (`.param .align 64 .b8`),
+preserving `byval` parameter-space residency without copying to thread-local memory.
+Required for Hopper/Blackwell TMA descriptors (`CUtensorMap`).
+"""
+struct CGridConstant{T}
+    val::T
+end
+
+@noinline function grid_constant_pointer(x::CGridConstant{T})::UInt64 where {T}
+    # Lowered in `lower_grid_constant_pointers!` (in `finish_ir!`) to `ptrtoint`
+    # of the kernel's `byval align(64) readonly "nvvm.grid_constant"` parameter.
+    Base.donotdelete(x)
+    return Base.llvmcall(
+        ("""declare i64 @gpucompiler.grid_constant.placeholder()
+            define i64 @entry() {
+                %r = call i64 @gpucompiler.grid_constant.placeholder()
+                ret i64 %r
+            }""", "entry"), UInt64, Tuple{})
+end
 
 Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     cap::VersionNumber
@@ -45,6 +68,7 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     maxthreads::Union{Nothing,Int,NTuple{<:Any,Int}} = nothing
     blocks_per_sm::Union{Nothing,Int} = nothing
     maxregs::Union{Nothing,Int} = nothing
+    clustersize::Union{Nothing,Int,NTuple{<:Any,Int}} = nothing
 
     fastmath::Bool = Base.JLOptions().fast_math == 1
     # Decoupled FP32 controls (independent of monolithic fastmath):
@@ -110,6 +134,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.maxthreads, h)
     h = hash(target.blocks_per_sm, h)
     h = hash(target.maxregs, h)
+    h = hash(target.clustersize, h)
     h = hash(target.fastmath, h)
     h = hash(target.ftz, h)
     h = hash(target.prec_div, h)
@@ -256,6 +281,7 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.maxthreads !== nothing && print(io, ", maxthreads=$(job.config.target.maxthreads)")
     job.config.target.blocks_per_sm !== nothing && print(io, ", blocks_per_sm=$(job.config.target.blocks_per_sm)")
     job.config.target.maxregs !== nothing && print(io, ", maxregs=$(job.config.target.maxregs)")
+    job.config.target.clustersize !== nothing && print(io, ", clustersize=$(job.config.target.clustersize)")
     job.config.target.ftz && !job.config.target.fastmath && print(io, ", ftz")
     job.config.target.prec_div != (job.config.target.fastmath ? 0 : 2) && print(io, ", prec_div=$(job.config.target.prec_div)")
     !job.config.target.lsr && print(io, ", lsr=false")
@@ -298,6 +324,11 @@ function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
     end
 
     if job.config.kernel
+        # mark `CGridConstant{T}` parameters as `byval align(64) readonly "nvvm.grid_constant"`
+        # before `lower_byval` copies aggregates to stack. `grid_constant_pointer(x)` calls are
+        # lowered later in `finish_ir!` after `RemoveJuliaAddrspacesPass` removes `addrspace(11)`.
+        mark_grid_constants!(job, mod, entry)
+
         # work around bad byval codegen (JuliaGPU/GPUCompiler.jl#92)
         entry = lower_byval(job, mod, entry)
 
@@ -354,12 +385,135 @@ function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                   StringAttribute("nvvm.maxnreg", string(job.config.target.maxregs)))
         end
 
+        if job.config.target.clustersize !== nothing
+            bounds = ntuple(i -> i <= length(job.config.target.clustersize) ?
+                                 job.config.target.clustersize[i] : 1, 3)
+            for (bound, name) in zip(bounds, (:x, :y, :z))
+                append!(annotations, [MDString("cluster_dim_$name"),
+                                      ConstantInt(Int32(bound))])
+            end
+            push!(entry.function_attributes,
+                  StringAttribute("nvvm.cluster_dim", join(bounds, ",")))
+        end
+
         if length(annotations) > 1
             push!(get!(mod.metadata, "nvvm.annotations").operands, MDNode(annotations))
         end
     end
 
     return entry
+end
+
+# Mark `CGridConstant{T}` kernel parameters with `align(64) readonly "nvvm.grid_constant"`
+# so `lower_byval` leaves them in `.param` space, and keep `grid_constant_pointer` helpers
+# externally visible through `optimize!` so DeadArgElim does not drop the parameter operand.
+function mark_grid_constants!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
+                              mod::LLVM.Module, entry::LLVM.Function)
+    args = classify_arguments(job, entry.function_type)
+    has_gc = false
+    for arg in args
+        arg.typ <: CGridConstant || continue
+        arg.cc == BITS_REF || error("CGridConstant argument of type $(arg.typ) must be passed by reference (byval)")
+        attrs = entry.parameter_attributes[arg.idx]
+        if !haskey(attrs, :byval)
+            push!(attrs, TypeAttribute(:byval, convert(LLVMType, arg.typ)))
+        end
+        push!(attrs, EnumAttribute(:align, 64))
+        push!(attrs, EnumAttribute(:readonly))
+        push!(attrs, StringAttribute("nvvm.grid_constant"))
+        has_gc = true
+    end
+    has_gc || return
+    for fn in mod.functions
+        occursin("grid_constant_pointer", fn.name) || continue
+        fn.linkage = LLVM.Linkage.External
+        push!(fn.function_attributes, EnumAttribute(:noinline))
+    end
+    return
+end
+
+# Lower `grid_constant_pointer(x)` calls after `RemoveJuliaAddrspacesPass` and
+# `read_byval_in_place!` (in `finish_ir!`), when the `byval` parameter is in generic
+# `addrspace(0)` and `ptrtoint` is legal.
+function lower_grid_constant_pointers!(mod::LLVM.Module, entry::LLVM.Function)
+    gc_params = Set{LLVM.Value}()
+    for (i, param) in enumerate(entry.parameters)
+        if haskey(entry.parameter_attributes[i], "nvvm.grid_constant")
+            push!(gc_params, param)
+        end
+    end
+    isempty(gc_params) && return
+
+    function trace_grid_constant_param(val::LLVM.Value, seen=Set{LLVM.Value}())
+        val in seen && return nothing
+        push!(seen, val)
+        val in gc_params && return val
+        if val isa LLVM.BitCastInst || val isa LLVM.AddrSpaceCastInst ||
+           val isa LLVM.GetElementPtrInst || val isa LLVM.FreezeInst
+            return trace_grid_constant_param(val.operands[1], seen)
+        elseif val isa LLVM.AllocaInst
+            for use in val.uses
+                user = use.user
+                if user isa LLVM.CallInst
+                    callee = user.called_operand
+                    if callee isa LLVM.Function && startswith(callee.name, "llvm.memcpy.")
+                        dst, src = user.operands[1], user.operands[2]
+                        if dst == val || (dst isa LLVM.BitCastInst && dst.operands[1] == val)
+                            r = trace_grid_constant_param(src, seen)
+                            r !== nothing && return r
+                        end
+                    end
+                elseif user isa LLVM.StoreInst && user.operands[2] == val
+                    src = user.operands[1]
+                    if src isa LLVM.LoadInst
+                        r = trace_grid_constant_param(src.operands[1], seen)
+                        r !== nothing && return r
+                    end
+                end
+            end
+        end
+        return nothing
+    end
+
+    gc_helpers = Set{LLVM.Function}()
+    calls_to_replace = Tuple{LLVM.CallInst, LLVM.Value}[]
+    for bb in entry.blocks, inst in bb.instructions
+        inst isa LLVM.CallInst || continue
+        callee = inst.called_operand
+        callee isa LLVM.Function || continue
+        occursin("grid_constant_pointer", callee.name) || continue
+        length(inst.operands) >= 2 || continue
+        root = trace_grid_constant_param(inst.operands[1])
+        root === nothing && error("grid_constant_pointer argument does not trace to a CGridConstant kernel parameter: $(string(inst))")
+        push!(calls_to_replace, (inst, root))
+        push!(gc_helpers, callee)
+    end
+
+    @dispose builder=IRBuilder() begin
+        for (call, root) in calls_to_replace
+            position!(builder, LLVM.before(call))
+            addr = ptrtoint!(builder, root, call.value_type)
+            replace_uses!(call, addr)
+            erase!(call)
+        end
+    end
+
+    # Erase now-unused `grid_constant_pointer` helpers first, then placeholder declarations.
+    for fn in gc_helpers
+        isempty(fn.uses) && erase!(fn)
+    end
+    for fn in collect(mod.functions)
+        if occursin("grid_constant_pointer", fn.name) && isempty(fn.uses)
+            erase!(fn)
+        end
+    end
+    for fn in collect(mod.functions)
+        if fn.name in ("gpucompiler.grid_constant.placeholder", "jl_f_donotdelete") &&
+           isempty(fn.uses)
+            erase!(fn)
+        end
+    end
+    return
 end
 
 function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
@@ -465,9 +619,13 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
 
     target = job.config.target
     if job.config.kernel
-        # Stage 2: read byval parameters in place (unwrapping FreezeInst)
+        # Stage 2: read byval parameters in place (unwrapping FreezeInst & skipping nvvm.grid_constant)
         calls = target.backend === :nvvm || (target.cap >= v"7.0" && target.ptx >= v"7.7")
         entry = read_byval_in_place!(job, mod, entry; calls)
+
+        # Stage 3: lower `grid_constant_pointer(x)` after `read_byval_in_place!` and
+        # `RemoveJuliaAddrspacesPass` have remapped `byval` parameters out of `addrspace(11)`.
+        lower_grid_constant_pointers!(mod, entry)
     end
 
     # Stage 4: transcendental diet + shared-divisor recip + div.full (no-ftz) + dual-scalar SLP + custom passes

@@ -3049,6 +3049,54 @@ end
     end
 end
 
+@testset "CGridConstant and clustersize" begin
+    @test hash(PTXCompilerTarget(cap=v"9.0")) !=
+          hash(PTXCompilerTarget(cap=v"9.0", clustersize=(2, 1, 1)))
+    @test hash(PTXCompilerTarget(cap=v"9.0", clustersize=2)) !=
+          hash(PTXCompilerTarget(cap=v"9.0", clustersize=4))
+
+    mod = @eval module $(gensym())
+        using GPUCompiler: CGridConstant, grid_constant_pointer
+        struct TensorDesc
+            w::NTuple{16, UInt64}
+        end
+        struct BigParam
+            v::NTuple{8, Float32}
+        end
+        function kernel_gc(out::Ptr{UInt64}, desc::CGridConstant{TensorDesc})
+            unsafe_store!(out, grid_constant_pointer(desc))
+            return
+        end
+        function kernel_gc_and_byval(out::Ptr{UInt64}, outf::Ptr{Float32},
+                                     desc::CGridConstant{TensorDesc}, bp::BigParam, idx::Int)
+            unsafe_store!(out, grid_constant_pointer(desc))
+            unsafe_store!(outf, @inbounds bp.v[idx])
+            return
+        end
+    end
+
+    ir_gc = sprint(io -> PTX.code_llvm(io, mod.kernel_gc,
+                                       Tuple{Ptr{UInt64}, CGridConstant{mod.TensorDesc}};
+                                       backend, cap=v"9.0", ptx=v"8.0",
+                                       clustersize=(2, 2, 1),
+                                       kernel=true, raw=true, dump_module=true))
+    @test occursin("\"nvvm.grid_constant\"", ir_gc)
+    @test occursin("byval(", ir_gc)
+    @test occursin("align 64", ir_gc)
+    @test occursin("ptrtoint", ir_gc)
+    @test !occursin("grid_constant.placeholder", ir_gc)
+    @test occursin("\"nvvm.cluster_dim\"=\"2,2,1\"", ir_gc)
+
+    # Combined CGridConstant + normal byval aggregate (read_byval_in_place! -> lower_grid_constant_pointers!)
+    ir_mix = sprint(io -> PTX.code_llvm(io, mod.kernel_gc_and_byval,
+                                        Tuple{Ptr{UInt64}, Ptr{Float32}, CGridConstant{mod.TensorDesc}, mod.BigParam, Int};
+                                        backend, cap=v"9.0", ptx=v"8.0",
+                                        kernel=true, raw=true, dump_module=true))
+    @test occursin("\"nvvm.grid_constant\"", ir_mix)
+    @test !occursin("grid_constant.placeholder", ir_mix)
+    @test occursin("ptrtoint", ir_mix)
+end
+
 end
 end # NVPTX in LLVM.backends()
 

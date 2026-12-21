@@ -722,6 +722,11 @@ function lower_byval(@nospecialize(job::CompilerJob), mod::LLVM.Module, f::LLVM.
     byval = BitVector(undef, length(ft.parameters))
     types = Vector{LLVMType}(undef, length(ft.parameters))
     for i in 1:length(byval)
+        # Keep `__grid_constant__` parameters as `byval` in `.param` space (e.g. TMA CUtensorMap).
+        if haskey(f.parameter_attributes[i], "nvvm.grid_constant")
+            byval[i] = false
+            continue
+        end
         attr = get(f.parameter_attributes[i], :byval, nothing)
         byval[i] = attr !== nothing
         byval[i] && (types[i] = attr.value)
@@ -870,7 +875,9 @@ function read_byval_in_place!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
     dl = LLVM.datalayout(mod)
     first_arg = kernel_state_type(job) === Nothing ? 1 : 2
     params = [i for (i, param) in enumerate(f.parameters)
-              if i >= first_arg && !isempty(read_only_copies(dl, param, calls))]
+              if i >= first_arg &&
+                 !haskey(f.parameter_attributes[i], "nvvm.grid_constant") &&
+                 !isempty(read_only_copies(dl, param, calls))]
     isempty(params) && return f
 
     @tracepoint "read byval in place" begin

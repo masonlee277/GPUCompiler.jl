@@ -90,6 +90,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     feature_set=:baseline,
                     minthreads=nothing, maxthreads=nothing,
                     blocks_per_sm=nothing, maxregs=nothing,
+                    clustersize=nothing,
                     fastmath=false, ftz=fastmath, prec_div=(fastmath ? 0 : 2),
                     prec_sqrt=!fastmath, fma_contraction=true, lsr=true,
                     shared_recip=:none, system_atomics=true,
@@ -105,6 +106,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = PTXCompilerTarget(; cap, ptx, feature_set, backend,
                                  minthreads, maxthreads, blocks_per_sm, maxregs,
+                                 clustersize,
                                  fastmath, ftz, prec_div, prec_sqrt,
                                  fma_contraction, lsr, shared_recip, system_atomics,
                                  inline_helpers, target_aware_tm, llvmgpu_mid_o3,
