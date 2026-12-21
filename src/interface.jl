@@ -716,6 +716,18 @@ kernel_argument_alias_classes(@nospecialize(job::CompilerJob)) = nothing
 # kernel, access pattern, and hardware.
 kernel_argument_invariant_loads(@nospecialize(job::CompilerJob)) = false
 
+# Whether stores to memory of an alias class that the kernel ONLY writes to (`c ∈ written &&
+# c ∉ read`) should be lowered to streaming cache-bypassing stores (`STG.E.NA desc[UR4]` on
+# sm_80+). Returns `false` (none), `true` (every write-only class with `align >= 32`), or an
+# iterable of alias class IDs whose pitch/base alignment has been verified >= 32 bytes by
+# the caller (preventing unaligned sector-eviction regressions).
+kernel_argument_streaming_stores(@nospecialize(job::CompilerJob)) = false
+
+# Whether unit-stride (`tid.x`) loads from read-only alias classes (`c ∉ written`) should
+# emit `ld.global[.nc].L2::256B` (`LDG.E.LTC256B` on sm_90+). Returns `false`, `true`, or
+# an iterable of eligible alias class IDs.
+kernel_argument_l2_256b_loads(@nospecialize(job::CompilerJob)) = false
+
 # Does the target need to pass kernel arguments by value?
 pass_by_value(@nospecialize(job::CompilerJob)) = true
 

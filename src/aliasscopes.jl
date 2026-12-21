@@ -6,9 +6,12 @@
 # the pass below attaches them to the memory accesses of the kernel as scoped `noalias`
 # metadata, which is what `noalias` arguments become when LLVM inlines a function.
 #
-# The facts are only valid for the arguments the kernel was compiled for, so the caller is
-# responsible for keying compilation on them (e.g. by including them in the job's params)
-# and for not reusing the kernel with arguments that alias differently.
+# Two-phase pass (`export_streaming::Bool`):
+# - Pass 1 (`export_streaming=false`, pre-LSV): attaches `!alias.scope`, `!noalias`, and
+#   `!invariant.load` without premature `!nontemporal`.
+# - Pass 2 (`export_streaming=true`, post-LSV): re-tags coalesced vector loads/stores and
+#   exports write-only streaming scopes (`gpu.writeonly_streaming_scopes` + `!nontemporal`)
+#   and read-only L2::256B scopes (`gpu.readonly_l2_256b_scopes`).
 
 # Trace a pointer back to the pointer it was derived from in the arguments of `f`. Returns
 # `(param, offset)`, identifying the pointer stored at byte `offset` of LLVM parameter
@@ -27,6 +30,8 @@ function aggregate_origin(o::ArgumentOrigins, val::LLVM.Value)
         idx = get(o.params, val, nothing)
         idx === nothing && return nothing
         return (idx, 0)
+    elseif val isa LLVM.FreezeInst
+        return aggregate_origin(o, val.operands[1])
     elseif val isa LLVM.ExtractValueInst
         agg = val.operands[1]
         base = aggregate_origin(o, agg)
@@ -162,6 +167,7 @@ end
 struct ArgumentAliasScopes
     job::CompilerJob
     entry::String
+    export_streaming::Bool
 end
 
 function (self::ArgumentAliasScopes)(mod::LLVM.Module)
@@ -212,42 +218,140 @@ function (self::ArgumentAliasScopes)(mod::LLVM.Module)
     scopes = Dict(class => new_scope_node(domain, MDString("$(self.entry) argument class $class"))
                   for class in all_classes)
     for (inst, inst_classes) in tagged
-        append_metadata!(inst, LLVM.MD_alias_scope, Metadata[scopes[c] for c in inst_classes])
-        others = Metadata[scopes[c] for c in all_classes if !(c in inst_classes)]
-        isempty(others) || append_metadata!(inst, LLVM.MD_noalias, others)
+        # On re-tagging pass (export_streaming=true), replace any prior scopes for this entry
+        # with fresh unified scopes so instructions don't accumulate duplicate scope lists.
+        if self.export_streaming
+            md = LLVM.metadata(inst)
+            md[LLVM.MD_alias_scope] = MDNode(Metadata[scopes[c] for c in inst_classes])
+            others = Metadata[scopes[c] for c in all_classes if !(c in inst_classes)]
+            if isempty(others)
+                delete!(md, LLVM.MD_noalias)
+            else
+                md[LLVM.MD_noalias] = MDNode(others)
+            end
+        else
+            append_metadata!(inst, LLVM.MD_alias_scope, Metadata[scopes[c] for c in inst_classes])
+            others = Metadata[scopes[c] for c in all_classes if !(c in inst_classes)]
+            isempty(others) || append_metadata!(inst, LLVM.MD_noalias, others)
+        end
     end
 
-    # memory of a class that the kernel doesn't write to is invariant for its duration,
-    # which lets back-ends use non-coherent loads (`ld.global.nc` on NVPTX). that requires
-    # every write in the kernel to be attributed to a class.
     invariant = kernel_argument_invariant_loads(job)
-    invariant === false && return true
-    invariant_classes = invariant === true ? nothing : Set{Int}(invariant)
-    invariant_classes !== nothing && isempty(invariant_classes) && return true
+    streaming = self.export_streaming ? kernel_argument_streaming_stores(job) : false
+    l2_256b   = self.export_streaming ? kernel_argument_l2_256b_loads(job)    : false
+    if invariant === false && streaming === false && l2_256b === false
+        return true
+    end
+
+    invariant_classes = (invariant === false || invariant === true) ? nothing : Set{Int}(invariant)
+    streaming_classes = (streaming === false || streaming === true) ? nothing : Set{Int}(streaming)
+    l2_256b_classes   = (l2_256b === false   || l2_256b === true)   ? nothing : Set{Int}(l2_256b)
+
     written = Set{Int}()
+    read = Set{Int}()
     tagged_classes = Dict{LLVM.Instruction,Vector{Int}}(tagged)
-    all_attributed = true
+    function ptr_class(ptr::LLVM.Value)
+        origin = pointer_origin(o, ptr)
+        origin isa Tuple || return nothing
+        return get(classes, origin, nothing)
+    end
+
+    all_writes_attributed = true
+    all_reads_attributed = true
     global_as = Set(LLVM.addrspace(ptr.value_type)
                     for (inst, _) in tagged for ptr in accessed_pointers(inst))
+    need_reads = (streaming !== false)
     for bb in f.blocks, inst in bb.instructions
         if orders_memory(inst)
-            all_attributed = false
+            all_writes_attributed = false
+            all_reads_attributed = false
             break
         end
-        may_write(inst, global_as) || continue
-        inst_classes = get(tagged_classes, inst, nothing)
-        if inst_classes === nothing
-            all_attributed = false
-            break
+        if may_write(inst, global_as)
+            if inst isa LLVM.CallInst && accessed_pointers(inst) !== nothing
+                c = ptr_class(inst.operands[1])
+                if c === nothing
+                    all_writes_attributed = false
+                else
+                    push!(written, c)
+                end
+            else
+                inst_classes = get(tagged_classes, inst, nothing)
+                if inst_classes === nothing
+                    all_writes_attributed = false
+                else
+                    union!(written, inst_classes)
+                end
+            end
         end
-        union!(written, inst_classes)
+        if need_reads && may_read(inst, global_as)
+            if inst isa LLVM.CallInst && accessed_pointers(inst) !== nothing
+                c = ptr_class(inst.operands[2])
+                if c === nothing
+                    all_reads_attributed = false
+                else
+                    push!(read, c)
+                end
+            else
+                inst_classes = get(tagged_classes, inst, nothing)
+                if inst_classes === nothing
+                    all_reads_attributed = false
+                else
+                    union!(read, inst_classes)
+                end
+            end
+        end
     end
-    if all_attributed
-        for (inst, inst_classes) in tagged
-            inst isa LLVM.LoadInst || continue
-            any(in(written), inst_classes) && continue
-            invariant_classes === nothing || all(in(invariant_classes), inst_classes) || continue
-            LLVM.metadata(inst)[LLVM.MD_invariant_load] = MDNode(Metadata[])
+
+    # 1. Read-only classes (`c ∉ written`): !invariant.load and L2::256B scope export
+    if all_writes_attributed
+        if invariant !== false && (invariant_classes === nothing || !isempty(invariant_classes))
+            for (inst, inst_classes) in tagged
+                inst isa LLVM.LoadInst || continue
+                any(in(written), inst_classes) && continue
+                invariant_classes === nothing || all(in(invariant_classes), inst_classes) || continue
+                LLVM.metadata(inst)[LLVM.MD_invariant_load] = MDNode(Metadata[])
+            end
+        end
+        if l2_256b !== false && (l2_256b_classes === nothing || !isempty(l2_256b_classes))
+            ro_scopes = Metadata[MDString(self.entry)]
+            for c in all_classes
+                c in written && continue
+                (l2_256b_classes === nothing || c in l2_256b_classes) || continue
+                push!(ro_scopes, MDString("$(self.entry) argument class $c"))
+            end
+            if length(ro_scopes) > 1
+                push!(get!(mod.metadata, "gpu.readonly_l2_256b_scopes").operands,
+                      MDNode(ro_scopes))
+            end
+        end
+    end
+
+    # 2. Mathematically proven write-only classes (`c ∈ written && c ∉ read`):
+    #    export scope names + !nontemporal AFTER LSV/vectorization so late PTX lowering
+    #    emits `STG.E.NA desc[UR4]` (v1/v2/v4/v8) without interfering with LSV!
+    if need_reads && all_reads_attributed &&
+       (streaming_classes === nothing || !isempty(streaming_classes))
+        wo_classes = Set{Int}()
+        for c in written
+            c in read && continue
+            (streaming_classes === nothing || c in streaming_classes) || continue
+            push!(wo_classes, c)
+        end
+        if !isempty(wo_classes)
+            caller_certified = streaming_classes !== nothing ? Int32(1) : Int32(0)
+            wo_scopes = Metadata[MDString(self.entry), ConstantInt(caller_certified)]
+            for c in sort!(collect(wo_classes))
+                push!(wo_scopes, MDString("$(self.entry) argument class $c"))
+            end
+            push!(get!(mod.metadata, "gpu.writeonly_streaming_scopes").operands,
+                  MDNode(wo_scopes))
+            nt_md = MDNode(Metadata[ConstantInt(Int32(1))])
+            for (inst, inst_classes) in tagged
+                inst isa LLVM.StoreInst || continue
+                all(in(wo_classes), inst_classes) || continue
+                LLVM.metadata(inst)[LLVM.MD_nontemporal] = nt_md
+            end
         end
     end
 
@@ -268,11 +372,13 @@ const NON_ARGUMENT_WRITING_CALLS = (
     "gpu_report_exception_name",
 )
 
-# Does `val` trace directly to thread-private stack storage or GPU runtime kernel state,
-# which cannot alias any global-memory kernel argument?
+# Does `val` trace directly to thread-private stack storage, constant globals, or GPU
+# runtime kernel state, which cannot alias any global-memory kernel argument?
 function is_non_argument_storage(val::LLVM.Value)
     for _ in 1:64
         if val isa LLVM.AllocaInst
+            return true
+        elseif val isa LLVM.GlobalVariable && LLVM.isconstant(val)
             return true
         elseif val isa LLVM.CallInst
             callee = val.called_operand
@@ -280,7 +386,7 @@ function is_non_argument_storage(val::LLVM.Value)
         elseif val isa LLVM.GetElementPtrInst || val isa LLVM.BitCastInst ||
                val isa LLVM.AddrSpaceCastInst || val isa LLVM.IntToPtrInst ||
                val isa LLVM.PtrToIntInst || val isa LLVM.ExtractValueInst ||
-               val isa LLVM.FreezeInst
+               val isa LLVM.FreezeInst || val isa LLVM.ConstantExpr
             val = val.operands[1]
         else
             return false
@@ -307,7 +413,13 @@ function orders_memory(inst::LLVM.Instruction)
     return false
 end
 
-# can this instruction write memory that is visible to the kernel's arguments?
+@inline function _argument_memory_mask()
+    return LLVM.version() >= v"21" ?
+        LLVM.MemoryEffects(:readwrite; inaccessiblemem=:none, errnomem=:none) :
+        LLVM.MemoryEffects(:readwrite; inaccessiblemem=:none)
+end
+
+# Can this instruction write memory that is visible to the kernel's arguments?
 #
 # XXX: this assumes that distinct non-generic address spaces are disjoint, which holds for
 #      PTX (where `global_as` is the global address space) but not for every target.
@@ -329,6 +441,12 @@ function may_write(inst::LLVM.Instruction, global_as,
             (as == 0 || 0 in global_as || as in global_as) || return false
             return !is_non_argument_storage(dst)
         end
+        # Check effective memory effects BEFORE `callee isa LLVM.Function` so pure or
+        # read-only InlineAsm (e.g. `rcp.approx`, `createpolicy`, `ld.global.nc`) and
+        # `@llvm.assume` (`inaccessiblemem`) never poison write attribution.
+        mask = _argument_memory_mask()
+        (LLVM.effective_memory_effects(inst) & mask).access in (:write, :readwrite) ||
+            return false
         callee = inst.called_operand
         callee isa LLVM.Function || return true
         name = callee.name
@@ -336,12 +454,6 @@ function may_write(inst::LLVM.Instruction, global_as,
         # kernel argument memory
         (startswith(name, "llvm.nvvm.barrier") || startswith(name, "llvm.lifetime.") ||
          name in NON_ARGUMENT_WRITING_CALLS) && return false
-        # inaccessible and errno memory cannot alias kernel arguments
-        mask = LLVM.version() >= v"21" ?
-            LLVM.MemoryEffects(:readwrite; inaccessiblemem=:none, errnomem=:none) :
-            LLVM.MemoryEffects(:readwrite; inaccessiblemem=:none)
-        (LLVM.effective_memory_effects(inst) & mask).access in (:write, :readwrite) ||
-            return false
         # inspect helper definitions in this module (e.g. cold exception thunks) rather than
         # failing conservatively
         if !isdeclaration(callee)
@@ -358,5 +470,54 @@ function may_write(inst::LLVM.Instruction, global_as,
     return false
 end
 
-ArgumentAliasScopesPass(job, entry) =
-    ModulePass("GPUArgumentAliasScopes", ArgumentAliasScopes(job, entry))
+# Can this instruction read memory that is visible to the kernel's arguments?
+function may_read(inst::LLVM.Instruction, global_as,
+                  visited::Union{Nothing,Set{LLVM.Function}}=nothing)
+    if orders_memory(inst)
+        return true
+    elseif inst isa LLVM.LoadInst || inst isa LLVM.AtomicRMWInst ||
+           inst isa LLVM.AtomicCmpXchgInst
+        ptr = inst.operands[1]
+        as = LLVM.addrspace(ptr.value_type)
+        (as == 0 || 0 in global_as || as in global_as) || return false
+        return !is_non_argument_storage(ptr)
+    elseif inst isa LLVM.StoreInst || inst isa LLVM.FenceInst
+        return false
+    elseif inst isa LLVM.CallBase
+        if accessed_pointers(inst) !== nothing
+            callee = inst.called_operand
+            callee isa LLVM.Function && startswith(callee.name, "llvm.memset") && return false
+            src = inst.operands[2]
+            as = LLVM.addrspace(src.value_type)
+            (as == 0 || 0 in global_as || as in global_as) || return false
+            return !is_non_argument_storage(src)
+        end
+        # Check effective memory effects BEFORE `callee isa LLVM.Function`!
+        mask = _argument_memory_mask()
+        (LLVM.effective_memory_effects(inst) & mask).access in (:read, :readwrite) ||
+            return false
+        callee = inst.called_operand
+        callee isa LLVM.Function || return true
+        name = callee.name
+        (startswith(name, "llvm.nvvm.barrier") || startswith(name, "llvm.lifetime.") ||
+         name in NON_ARGUMENT_WRITING_CALLS) && return false
+        if LLVM.terminator(LLVM.parent(inst)) isa LLVM.UnreachableInst
+            return false
+        end
+        if !isdeclaration(callee)
+            seen = visited === nothing ? Set{LLVM.Function}() : visited
+            callee in seen && return false
+            push!(seen, callee)
+            for cbb in callee.blocks, cinst in cbb.instructions
+                may_read(cinst, global_as, seen) && return true
+            end
+            return false
+        end
+        return true
+    end
+    return false
+end
+
+ArgumentAliasScopesPass(job, entry; export_streaming::Bool=false) =
+    ModulePass(export_streaming ? "GPUArgumentAliasScopesStreaming" : "GPUArgumentAliasScopes",
+               ArgumentAliasScopes(job, entry, export_streaming))

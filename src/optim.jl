@@ -70,7 +70,10 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, IRCEWithCleanupPass(job))
             register!(pb, AnnotateThrowBranchesPass())
             register!(pb, GPULowerJuliaAddrspacesPass(job))
-            entry === nothing || register!(pb, ArgumentAliasScopesPass(job, entry))
+            entry === nothing || begin
+                register!(pb, ArgumentAliasScopesPass(job, entry; export_streaming=false))
+                register!(pb, ArgumentAliasScopesPass(job, entry; export_streaming=true))
+            end
 
             add!(pb, ModulePassManager()) do mpm
                 buildNewPMPipeline!(mpm, job, opt_level; entry)
@@ -79,6 +82,16 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
         end
         optimize_module!(job, mod)
         run!(DeadArgumentEliminationPass(), mod, tm)
+        if job.config.target isa PTXCompilerTarget && job.config.target.inline_helpers
+            # Clean up dead relocation loads left behind when DAE strips unused
+            # Symbol arguments from cold throw helpers.
+            @dispose pb=PassBuilder() begin
+                add!(pb, FunctionPassManager()) do fpm
+                    add!(fpm, ADCEPass())
+                end
+                run!(pb, mod, tm)
+            end
+        end
     end
     return
 end
@@ -87,11 +100,17 @@ function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level;
                              entry::Union{Nothing,String}=nothing)
     buildEarlySimplificationPipeline(mpm, job, opt_level)
     add!(mpm, AlwaysInlinerPass())
+    if opt_level >= 2 && !uses_julia_runtime(job) &&
+       job.config.target isa PTXCompilerTarget && job.config.target.inline_helpers
+        # Cost-based LLVM inlining promotes internal device helpers (respecting
+        # `noinline`/`noreturn` throw thunks) before SROA and ArgumentAliasScopesPass.
+        add!(mpm, "cgscc(inline)")
+    end
     buildEarlyOptimizerPipeline(mpm, job, opt_level)
-    # once inlining and SROA have exposed which argument every access is derived from,
-    # and before the loop and scalar optimizations that benefit from knowing
+    # Pass 1: once inlining and SROA have exposed argument provenance, attach scoped
+    # noalias + !invariant.load before loop/scalar/vector passes (without premature !nontemporal).
     if entry !== nothing && opt_level >= 2
-        add!(mpm, ArgumentAliasScopesPass(job, entry))
+        add!(mpm, ArgumentAliasScopesPass(job, entry; export_streaming=false))
     end
     add!(mpm, FunctionPassManager()) do fpm
         buildLoopOptimizerPipeline(fpm, job, opt_level)
@@ -102,10 +121,22 @@ function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level;
         end
         if (can_vectorize(job)) && opt_level >= 2
             buildVectorPipeline(fpm, job, opt_level)
+            if job.config.target isa PTXCompilerTarget
+                add!(fpm, LoadStoreVectorizerPass())
+            end
         end
         if isdebug(:optim)
             add!(fpm, WarnMissedTransformationsPass())
         end
+    end
+    # Pass 2: re-attach alias scopes + !invariant.load on newly coalesced vector loads/stores
+    # and export write-only streaming (`STG.E.NA`) & read-only `L2::256B` scopes before
+    # `AddKernelStatePass` alters the entry function signature.
+    if entry !== nothing && opt_level >= 2 &&
+       (kernel_argument_streaming_stores(job) !== false ||
+        kernel_argument_l2_256b_loads(job) !== false ||
+        kernel_argument_invariant_loads(job) !== false)
+        add!(mpm, ArgumentAliasScopesPass(job, entry; export_streaming=true))
     end
     buildIntrinsicLoweringPipeline(mpm, job, opt_level)
     buildCleanupPipeline(mpm, job, opt_level)

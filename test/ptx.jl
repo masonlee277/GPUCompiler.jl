@@ -1172,6 +1172,86 @@ end
                                             alias_classes=disjoint, invariant_loads=[2]))
     @test !occursin("ijl_apply_generic", ir_generic)
     @test !occursin("!invariant.load", ir_generic)
+
+    # pure/read-only InlineAsm never poisons write/read attribution, and two-phase
+    # ArgumentAliasScopesPass exports write-only streaming & read-only L2::256B scopes
+    mod_stream = @eval module $(gensym())
+        using Core.Intrinsics: llvmcall
+        using LLVM.Interop: unsafe_load, unsafe_store!
+        struct Buf
+            ptr::Core.LLVMPtr{Float32,1}
+        end
+        @inline pure_rcp(x::Float32) = llvmcall(
+            ("""define float @entry(float %x) {
+                    %r = call float asm "rcp.approx.f32 \$0, \$1;", "=f,f"(float %x) #0
+                    ret float %r
+                }
+                attributes #0 = { nounwind memory(none) }""", "entry"),
+            Float32, Tuple{Float32}, x)
+        function kernel_wo(out::Buf, inp::Buf, i::Int)
+            v = unsafe_load(inp.ptr, i, Val(4))
+            unsafe_store!(out.ptr, pure_rcp(v), i, Val(4))
+            return
+        end
+        function kernel_rw(out::Buf, inp::Buf, i::Int)
+            v = unsafe_load(inp.ptr, i, Val(4)) + unsafe_load(out.ptr, i, Val(4))
+            unsafe_store!(out.ptr, v, i, Val(4))
+            return
+        end
+    end
+    tt_s = Tuple{mod_stream.Buf, mod_stream.Buf, Int}
+    disjoint_s = [(2, 0, 1), (3, 0, 2)]
+    ir_wo = sprint(io -> PTX.code_llvm(io, mod_stream.kernel_wo, tt_s; backend,
+                                       kernel=true, raw=true, dump_module=true,
+                                       alias_classes=disjoint_s, invariant_loads=true,
+                                       streaming_stores=true, l2_256b_loads=true))
+    @test occursin("!invariant.load", ir_wo)
+    @test occursin("!nontemporal", ir_wo)
+    @test occursin("!gpu.writeonly_streaming_scopes", ir_wo)
+    @test occursin("!gpu.readonly_l2_256b_scopes", ir_wo)
+
+    # read-write output class must NOT be exported as write-only streaming
+    ir_rw = sprint(io -> PTX.code_llvm(io, mod_stream.kernel_rw, tt_s; backend,
+                                       kernel=true, raw=true, dump_module=true,
+                                       alias_classes=disjoint_s, invariant_loads=true,
+                                       streaming_stores=true, l2_256b_loads=true))
+    @test occursin("!invariant.load", ir_rw)
+    @test !occursin("!nontemporal", ir_rw)
+    @test !occursin("!gpu.writeonly_streaming_scopes", ir_rw)
+
+    # FreezeInst unwrapping in aggregate_origin
+    LLVM.Context() do ctx
+        pty = GPUCompiler.supports_typed_pointers(ctx) ? "float addrspace(1)*" : "ptr addrspace(1)"
+        ir = """
+        define void @f({ $pty, $pty } %agg) {
+        entry:
+            %fr = freeze { $pty, $pty } %agg
+            %p1 = extractvalue { $pty, $pty } %fr, 0
+            %p2 = extractvalue { $pty, $pty } %fr, 1
+            %v = load float, $pty %p2, align 4
+            store float %v, $pty %p1, align 4
+            ret void
+        }
+        """
+        m = parse(LLVM.Module, ir)
+        f = m.functions["f"]
+        p = first(f.parameters)
+        o = GPUCompiler.ArgumentOrigins(m.datalayout, Dict(p => 1), Dict{LLVM.Value,Any}())
+        insts = collect(first(f.blocks).instructions)
+        p1_inst = insts[2]
+        p2_inst = insts[3]
+        @test GPUCompiler.aggregate_origin(o, p1_inst) == (1, 0)
+        @test GPUCompiler.aggregate_origin(o, p2_inst) == (1, sizeof(Ptr{Cvoid}))
+        dispose(m)
+    end
+
+    # inline_helpers=true enables cgscc(inline) + ADCEPass cleanly
+    @test hash(PTXCompilerTarget(cap=v"9.0", inline_helpers=false)) !=
+          hash(PTXCompilerTarget(cap=v"9.0", inline_helpers=true))
+    ir_inline = sprint(io -> PTX.code_llvm(io, mod_stream.kernel_wo, tt_s; backend,
+                                           kernel=true, raw=true, inline_helpers=true,
+                                           alias_classes=disjoint_s, invariant_loads=true))
+    @test occursin("!invariant.load", ir_inline)
 end
 
 @testset "calling convention" begin

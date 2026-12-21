@@ -926,17 +926,31 @@ function read_byval_in_place!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                 replace_uses!(slot, addr)
                 erase!(slot)
             end
+            # Unwrap any FreezeInst users of `value` so their ExtractValueInsts also lower
+            roots = LLVM.Value[value]
+            freezes = LLVM.FreezeInst[]
             for use in collect(LLVM.uses(value))
-                inst = use.user
-                inst isa LLVM.ExtractValueInst || continue
-                T, offset = aggregate_offset(dl, LLVM.value_type(value), LLVM.indices(inst))
-                position!(builder, LLVM.before(inst))
-                field = load!(builder, T, byte_offset!(builder, ptr, offset,
-                                                       LLVM.PointerType(T)))
-                LLVM.alignment!(field, min(LLVM.abi_alignment(dl, T),
-                                           gcd(LLVM.abi_alignment(dl, ft.parameters[i]), offset)))
-                replace_uses!(inst, field)
-                erase!(inst)
+                if use.user isa LLVM.FreezeInst
+                    push!(roots, use.user)
+                    push!(freezes, use.user)
+                end
+            end
+            for root in roots
+                for use in collect(LLVM.uses(root))
+                    inst = use.user
+                    inst isa LLVM.ExtractValueInst || continue
+                    T, offset = aggregate_offset(dl, LLVM.value_type(root), LLVM.indices(inst))
+                    position!(builder, LLVM.before(inst))
+                    field = load!(builder, T, byte_offset!(builder, ptr, offset,
+                                                           LLVM.PointerType(T)))
+                    LLVM.alignment!(field, min(LLVM.abi_alignment(dl, T),
+                                               gcd(LLVM.abi_alignment(dl, ft.parameters[i]), offset)))
+                    replace_uses!(inst, field)
+                    erase!(inst)
+                end
+            end
+            for fr in freezes
+                isempty(LLVM.uses(fr)) && erase!(fr)
             end
             # (stores of the whole value to other slots read it from the parameter)
             isempty(LLVM.uses(value)) && erase!(value)
@@ -953,8 +967,9 @@ function erase_with_operands!(inst::LLVM.Instruction)
     operands = collect(LLVM.operands(inst))
     erase!(inst)
     for op in operands
-        (op isa LLVM.ExtractValueInst || op isa LLVM.GetElementPtrInst ||
-         op isa LLVM.BitCastInst) && isempty(LLVM.uses(op)) && erase_with_operands!(op)
+        (op isa LLVM.ExtractValueInst || op isa LLVM.FreezeInst ||
+         op isa LLVM.GetElementPtrInst || op isa LLVM.BitCastInst) &&
+            isempty(LLVM.uses(op)) && erase_with_operands!(op)
     end
 end
 
@@ -1000,6 +1015,7 @@ end
 # the byte offset in `value` of `v`, if `v` is `value` or an element of it
 function value_offset(dl::LLVM.DataLayout, v::LLVM.Value, value::LLVM.Value)
     v == value && return 0
+    v isa LLVM.FreezeInst && return value_offset(dl, LLVM.operands(v)[1], value)
     v isa LLVM.ExtractValueInst || return nothing
     aggregate = LLVM.operands(v)[1]
     base = value_offset(dl, aggregate, value)
@@ -1024,7 +1040,7 @@ function read_only_copies(dl::LLVM.DataLayout, value::LLVM.Value, calls::Bool)
         v = pop!(worklist)
         for use in LLVM.uses(v)
             inst = use.user
-            if inst isa LLVM.ExtractValueInst
+            if inst isa LLVM.ExtractValueInst || inst isa LLVM.FreezeInst
                 push!(worklist, inst)
             elseif inst isa LLVM.StoreInst && use.operand_index == 1
                 slot = stack_slot(inst)
