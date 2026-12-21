@@ -77,6 +77,17 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     target_aware_tm::Bool = true
     llvmgpu_mid_o3::Bool = true
 
+    # Transcendental diet, cold-region outlining, dual-scalar SLP, and sparse warp dispatch IR passes:
+    #   math_diet:       :none | :exact_0ulp | :divfull_2ulp | :recip_cse_2ulp |
+    #                    :fast_trans | :sfu_diet | :sfu_diet_keep_pow
+    #   cold_outline:    :none | :body | :sese | :body_and_sese
+    #   dual_scalar_slp: true enables twin-diamond merge + isomorphic <2 x float> packing
+    #   sparse_warp:     :none | :bitmask_1bit | :bytemask_1byte | :column_1bit
+    math_diet::Symbol = :none
+    cold_outline::Symbol = :none
+    dual_scalar_slp::Bool = false
+    sparse_warp::Symbol = :none
+
     # can system-scope atomics be used? the ISA supports them from sm_60 on (which
     # `validate_ir` checks separately), but some platforms reject them, e.g. Pascal GPUs
     # under Windows, or Tegra GPUs before sm_72.
@@ -109,6 +120,10 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.inline_helpers, h)
     h = hash(target.target_aware_tm, h)
     h = hash(target.llvmgpu_mid_o3, h)
+    h = hash(target.math_diet, h)
+    h = hash(target.cold_outline, h)
+    h = hash(target.dual_scalar_slp, h)
+    h = hash(target.sparse_warp, h)
     h = hash(target.system_atomics, h)
 
     h
@@ -245,6 +260,10 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.prec_div != (job.config.target.fastmath ? 0 : 2) && print(io, ", prec_div=$(job.config.target.prec_div)")
     !job.config.target.lsr && print(io, ", lsr=false")
     job.config.target.shared_recip !== :none && print(io, ", shared_recip=$(job.config.target.shared_recip)")
+    job.config.target.math_diet !== :none && print(io, ", math_diet=$(job.config.target.math_diet)")
+    job.config.target.cold_outline !== :none && print(io, ", cold_outline=$(job.config.target.cold_outline)")
+    job.config.target.dual_scalar_slp && print(io, ", dual_scalar_slp")
+    job.config.target.sparse_warp !== :none && print(io, ", sparse_warp=$(job.config.target.sparse_warp)")
     job.config.target.fastmath && print(io, ", fast math enabled")
     job.config.target.fma_contraction || print(io, ", FMA contraction disabled")
 end
@@ -359,6 +378,15 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
     if job.config.target.fastmath
         apply_fastmath!(mod)
     end
+    # Pre-opt transcendental diet (before libdevice bodies are inlined by `optimize!`)
+    if job.config.target.math_diet !== :none
+        apply_transcendental_diet_pre_opt!(mod, job.config.target.math_diet;
+                                           ftz=job.config.target.ftz)
+    end
+    # Custom pre-opt IR pass plugins
+    for pass! in ptx_pre_opt_passes(job)
+        pass!(job, mod)
+    end
     # Decoupled FTZ: allow IEEE 0.5-ULP normal-float FTZ (`div.rn.ftz.f32`)
     # independently of monolithic `fastmath` algebraic reassociation.
     if job.config.target.ftz
@@ -432,34 +460,48 @@ end
 
 function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLVM.Module,
                     entry::LLVM.Function)
-    # PTX has no atomics on the stack, and NVPTX doesn't legalize them
+    # Stage 1: PTX has no atomics on the stack, and NVPTX doesn't legalize them
     lower_local_atomics!(mod)
 
     target = job.config.target
     if job.config.kernel
-        # functions that aren't inlined get a generic pointer to a parameter (`cvta.param`),
-        # which NVPTX supports from sm_70 with PTX ISA 7.7
+        # Stage 2: read byval parameters in place (unwrapping FreezeInst)
         calls = target.backend === :nvvm || (target.cap >= v"7.0" && target.ptx >= v"7.7")
         entry = read_byval_in_place!(job, mod, entry; calls)
     end
 
+    # Stage 4: transcendental diet + shared-divisor recip + div.full (no-ftz) + dual-scalar SLP + custom passes
+    if target.math_diet !== :none
+        apply_transcendental_diet_post_opt!(mod, target.math_diet; ftz=target.ftz)
+    end
     if target.shared_recip !== :none
-        # SharedDivisorRecipPass (branchless reciprocal CSE for multi-RHS tridiagonal
-        # sweeps & shared-divisor stencil limiters).
         shared_divisor_recip!(mod, target.shared_recip)
     end
-
     if !target.fastmath && target.prec_div == 1 && target.backend !== :nvvm
-        # Always lower non-afn f32 fdiv to `div.full.f32` (NO `.ftz`!) on :nvptx/:llvmgpu
-        # so `setp.eq.f32` + `div.full.f32` never hits `0/0 = NaN` on subnormal inputs.
+        # Always lower remaining non-afn f32 fdiv to `div.full.f32` (NO `.ftz`!)
         lower_fdiv_full!(mod, false)
     end
+    if target.dual_scalar_slp
+        DualScalarSLP.merge_twin_predicate_diamonds!(entry)
+        DualScalarSLP.dual_scalar_pack!(mod; pack_selects=true, pack_phis=true)
+    end
+    for pass! in ptx_finish_ir_passes(job)
+        new_entry = pass!(job, mod, entry)
+        new_entry isa LLVM.Function && (entry = new_entry)
+    end
 
+    # Stage 5: outline cold regions (post-early-exit body / inner SESE regions)
+    if job.config.kernel && !job.config.only_entry && target.cold_outline !== :none
+        apply_cold_region_outliner!(mod, entry; mode=target.cold_outline)
+    end
+
+    # Stage 6: lower proven write-only streaming stores (`STG.E.NA desc[UR4]`) & read-only `L2::256B` loads
     if job.config.kernel
-        # Lower proven write-only streaming stores (`STG.E.NA desc[UR4]`, including native
-        # 256-bit `v4+v4 -> v8` coalescing on sm_100) and unit-stride read-only `L2::256B`
-        # loads (`LDG.E.LTC256B`) after all vectorization/unrolling.
         lower_ptx_streaming_mem!(job, mod, entry)
+        if target.sparse_warp !== :none
+            info = SparseWarpDispatch.inject_sparse_warp_prologue!(mod; mode=target.sparse_warp)
+            entry = mod.functions[info.fn_name]
+        end
     end
 
     return entry

@@ -2677,6 +2677,378 @@ end
     end
 end
 
+@testset "P3 passes, DualScalarSLP, SparseWarpDispatch, and custom IR-pass hooks" begin
+    @test hash(PTXCompilerTarget(cap=v"10.0", math_diet=:none)) !=
+          hash(PTXCompilerTarget(cap=v"10.0", math_diet=:sfu_diet_keep_pow))
+    @test hash(PTXCompilerTarget(cap=v"10.0", cold_outline=:none)) !=
+          hash(PTXCompilerTarget(cap=v"10.0", cold_outline=:body))
+    @test hash(PTXCompilerTarget(cap=v"10.0", dual_scalar_slp=false)) !=
+          hash(PTXCompilerTarget(cap=v"10.0", dual_scalar_slp=true))
+    @test hash(PTXCompilerTarget(cap=v"10.0", sparse_warp=:none)) !=
+          hash(PTXCompilerTarget(cap=v"10.0", sparse_warp=:bitmask_1bit))
+
+    # 1. emit_1mufu_cbrt! with ftz=false emits 2^24 subnormal prescaling guard
+    LLVM.Context() do ctx
+        ir = """
+        declare float @__nv_cbrtf(float)
+        define float @test_cbrt(float %x) {
+        entry:
+            %r = call float @__nv_cbrtf(float %x)
+            ret float %r
+        }
+        """
+        m_noftz = parse(LLVM.Module, ir)
+        res = GPUCompiler.apply_transcendental_diet_pre_opt!(m_noftz, :sfu_diet_keep_pow; ftz=false)
+        @test res.n_trans == 1
+        ir_str = string(m_noftz)
+        @test occursin("fcmp olt float", ir_str)
+        @test occursin("1.6777216", ir_str) || occursin("0x4170000000000000", ir_str) || occursin("16777216", ir_str) || occursin("0x3810000000000000", ir_str)
+        @test occursin("llvm.nvvm.rcp.approx.ftz.f", ir_str)
+        LLVM.verify(m_noftz)
+        dispose(m_noftz)
+    end
+
+    # 2. weno_mantissa_batch_rcp! respects only_positive_weno=true and preserves sign bit
+    LLVM.Context() do ctx
+        ir_neg = """
+        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
+        define float @test_neg(float %a, float %b, float %c) {
+        entry:
+            %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %a)
+            %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %b)
+            %r3 = call float @llvm.nvvm.rcp.approx.ftz.f(float %c)
+            %s1 = fadd float %r1, %r2
+            %s2 = fadd float %s1, %r3
+            ret float %s2
+        }
+        """
+        m1 = parse(LLVM.Module, ir_neg)
+        r_safe = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m1; batch_size=3, only_positive_weno=true)
+        @test r_safe.batches == 0
+        @test r_safe.after == 3
+        LLVM.verify(m1)
+        dispose(m1)
+
+        m2 = parse(LLVM.Module, ir_neg)
+        r_uns = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m2; batch_size=3, only_positive_weno=false)
+        @test r_uns.batches == 1
+        @test r_uns.after == 1
+        @test occursin("-2147483648", string(m2)) # sign mask 0x80000000 preserved!
+        LLVM.verify(m2)
+        dispose(m2)
+
+        ir_pos = """
+        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
+        declare float @llvm.maximum.f32(float, float)
+        define float @test_weno(float %x, float %y, float %z, float %tau) {
+        entry:
+            %b0 = fmul float %x, %x
+            %b1 = fmul float %y, %y
+            %b2 = fmul float %z, %z
+            %eps = call float @llvm.maximum.f32(float %tau, float 0x3810000000000000)
+            %d0 = fadd float %b0, %eps
+            %d1 = fadd float %b1, %eps
+            %d2 = fadd float %b2, %eps
+            %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d0)
+            %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d1)
+            %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d2)
+            %s1 = fadd float %r0, %r1
+            %s2 = fadd float %s1, %r2
+            ret float %s2
+        }
+        """
+        m3 = parse(LLVM.Module, ir_pos)
+        r_pos = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m3; batch_size=3, only_positive_weno=true)
+        @test r_pos.batches == 1
+        @test r_pos.after == 1
+        LLVM.verify(m3)
+        dispose(m3)
+    end
+
+    # 3. DualScalarSLP packs twin scalar fma chains into <2 x float>
+    mod_slp = @eval module $(gensym())
+        function paired_kernel(o1::Ptr{Float32}, o2::Ptr{Float32},
+                               a1::Float32, b1::Float32, c1::Float32,
+                               a2::Float32, b2::Float32, c2::Float32)
+            x1 = fma(a1, b1, c1)
+            x2 = fma(a2, b2, c2)
+            y1 = fma(x1, b1, a1)
+            y2 = fma(x2, b2, a2)
+            unsafe_store!(o1, y1)
+            unsafe_store!(o2, y2)
+            return
+        end
+    end
+    tt_slp = Tuple{Ptr{Float32},Ptr{Float32},Float32,Float32,Float32,Float32,Float32,Float32}
+    ir_slp = sprint(io -> PTX.code_llvm(io, mod_slp.paired_kernel, tt_slp; backend,
+                                        cap=v"10.0", ptx=v"8.8", kernel=true, raw=true,
+                                        dual_scalar_slp=true))
+    @test occursin("<2 x float>", ir_slp)
+
+    # 4. SparseWarpDispatch appends __sparse_warp_mask + warp-uniform early-exit prologue
+    ir_sp = sprint(io -> PTX.code_llvm(io, mod_slp.paired_kernel, tt_slp; backend,
+                                       cap=v"9.0", ptx=v"8.0", kernel=true, raw=true,
+                                       sparse_warp=:bitmask_1bit))
+    @test occursin("__sparse_warp_mask", ir_sp)
+    @test occursin("sparse_warp_entry", ir_sp)
+    @test occursin("ld.global.nc.u32", ir_sp)
+
+    # 5. Custom IR-pass plugin hooks (ptx_pre_opt_passes & ptx_finish_ir_passes)
+    pre_hits = Ref(0)
+    post_hits = Ref(0)
+    mod_hook = @eval module $(gensym())
+        using ..GPUCompiler
+        import ..PTX
+        struct HookParams <: AbstractCompilerParams
+            pre_hits::Base.RefValue{Int}
+            post_hits::Base.RefValue{Int}
+        end
+        GPUCompiler.runtime_module(::CompilerJob{PTXCompilerTarget,HookParams}) = PTX.PTXTestRuntime
+        function GPUCompiler.ptx_pre_opt_passes(job::CompilerJob{PTXCompilerTarget,HookParams})
+            hits = job.config.params.pre_hits
+            return ((j, m) -> (hits[] += 1; nothing),)
+        end
+        function GPUCompiler.ptx_finish_ir_passes(job::CompilerJob{PTXCompilerTarget,HookParams})
+            hits = job.config.params.post_hits
+            return ((j, m, e) -> (hits[] += 1; nothing),)
+        end
+        kernel(p::Ptr{Float32}, x::Float32) = (unsafe_store!(p, x + 1f0); return)
+    end
+    src_h = GPUCompiler.methodinstance(typeof(mod_hook.kernel), Tuple{Ptr{Float32},Float32}, Base.get_world_counter())
+    cfg_h = GPUCompiler.CompilerConfig(PTXCompilerTarget(; cap=v"9.0", ptx=v"8.0", backend),
+                                       mod_hook.HookParams(pre_hits, post_hits); kernel=true)
+    job_h = GPUCompiler.CompilerJob(src_h, cfg_h)
+    GPUCompiler.code_llvm(devnull, job_h)
+    @test pre_hits[] == 1
+    @test post_hits[] == 1
+
+    # 6. Soundness regressions for transcendental diet, outliner, DualScalarSLP, and SparseWarpDispatch
+    LLVM.Context() do ctx
+        # 6a. apply_transcendental_diet_post_opt!(ftz=false) uses NO-.ftz rcp/sqrt/rsqrt intrinsics
+        ir_diet = """
+        declare float @llvm.sqrt.f32(float)
+        define float @test_diet(float %a, float %b, float %d) {
+        entry:
+          %q1 = fdiv float %a, %d
+          %q2 = fdiv float %b, %d
+          %sq = call float @llvm.sqrt.f32(float %a)
+          %sq2 = call float @llvm.sqrt.f32(float %b)
+          %rsq = fdiv float 1.0, %sq2
+          %s1 = fadd float %q1, %q2
+          %s2 = fadd float %s1, %sq
+          %s3 = fadd float %s2, %rsq
+          ret float %s3
+        }
+        """
+        md_noftz = parse(LLVM.Module, ir_diet)
+        GPUCompiler.apply_transcendental_diet_post_opt!(md_noftz, :recip_cse_2ulp; ftz=false)
+        s_noftz = string(md_noftz)
+        @test occursin("llvm.nvvm.div.full(", s_noftz)
+        @test occursin("llvm.nvvm.sqrt.approx.f(", s_noftz)
+        @test occursin("llvm.nvvm.rsqrt.approx.f(", s_noftz)
+        @test !occursin(".ftz.f", s_noftz)
+        LLVM.verify(md_noftz); dispose(md_noftz)
+
+        # 6b. dual_scalar_pack! & seed_dual_scalar_slp! reject RAW load / barrier between twin stores
+        ir_raw = """
+        define ptx_kernel void @k_raw(float* %p1, float* %p2, float %a, float %b) {
+        entry:
+          %x1 = fadd float %a, %b
+          store float %x1, float* %p1, align 4
+          %v = load float, float* %p1, align 4
+          %x2 = fadd float %v, %b
+          store float %x2, float* %p2, align 4
+          ret void
+        }
+        """
+        m_raw1 = parse(LLVM.Module, ir_raw)
+        @test GPUCompiler.DualScalarSLP.seed_dual_scalar_slp!(m_raw1) == 0
+        LLVM.verify(m_raw1); dispose(m_raw1)
+
+        m_raw2 = parse(LLVM.Module, ir_raw)
+        st_raw = GPUCompiler.DualScalarSLP.dual_scalar_pack!(m_raw2)
+        @test st_raw[:pairs_packed] == 0
+        LLVM.verify(m_raw2); dispose(m_raw2)
+
+        # 6c. merge_twin_predicate_diamonds! rejects d1.side store (RAW) & conditional side load hoisting
+        ir_diam = """
+        define void @k_diam(i1 %c, float* %p, float* %q) {
+        entry:
+          br i1 %c, label %s1, label %m1
+        s1:
+          store float 1.0, float* %p, align 4
+          br label %m1
+        m1:
+          %lv = load float, float* %p, align 4
+          br i1 %c, label %s2, label %m2
+        s2:
+          %v2 = fadd float %lv, 2.0
+          br label %m2
+        m2:
+          %res = phi float [ %v2, %s2 ], [ 0.0, %m1 ]
+          store float %res, float* %q, align 4
+          ret void
+        }
+        """
+        m_diam = parse(LLVM.Module, ir_diam)
+        @test GPUCompiler.DualScalarSLP.merge_twin_predicate_diamonds!(m_diam.functions["k_diam"]) == 0
+        LLVM.verify(m_diam); dispose(m_diam)
+
+        ir_spec = """
+        define float @k_spec(i1 %c, i1 %guard, float* %p) {
+        entry:
+          br i1 %c, label %s1, label %m1
+        s1:
+          %t1 = fadd float 1.0, 2.0
+          br label %m1
+        m1:
+          %p1 = phi float [ %t1, %s1 ], [ 0.0, %entry ]
+          br i1 %guard, label %mid_side, label %h2
+        mid_side:
+          %unsafe_ld = load float, float* %p, align 4
+          br label %h2
+        h2:
+          %mv = phi float [ %unsafe_ld, %mid_side ], [ 0.0, %m1 ]
+          br i1 %c, label %s2, label %m2
+        s2:
+          %t2 = fadd float %unsafe_ld, %p1
+          br label %m2
+        m2:
+          %p2 = phi float [ %t2, %s2 ], [ %mv, %h2 ]
+          ret float %p2
+        }
+        """
+        # Note: valid SSA where conditional side defines value used in s2 only when dominated:
+        ir_spec2 = """
+        define float @k_spec2(i1 %c, i1 %guard, i32 %x, i32 %y) {
+        entry:
+          br i1 %c, label %s1, label %m1
+        s1:
+          %t1 = fadd float 1.0, 2.0
+          br label %m1
+        m1:
+          %p1 = phi float [ %t1, %s1 ], [ 0.0, %entry ]
+          br i1 %guard, label %mid_side, label %h2
+        mid_side:
+          %q = udiv i32 %x, %y
+          %qf = sitofp i32 %q to float
+          br label %h2
+        h2:
+          %mv = phi float [ %qf, %mid_side ], [ 0.0, %m1 ]
+          br i1 %c, label %s2, label %m2
+        s2:
+          %t2 = fadd float %mv, %p1
+          br label %m2
+        m2:
+          %p2 = phi float [ %t2, %s2 ], [ %mv, %h2 ]
+          ret float %p2
+        }
+        """
+        m_spec = parse(LLVM.Module, ir_spec2)
+        @test GPUCompiler.DualScalarSLP.merge_twin_predicate_diamonds!(m_spec.functions["k_spec2"]) == 0
+        LLVM.verify(m_spec); dispose(m_spec)
+
+        # 6d. weno_mantissa_batch_rcp! rejects fmul underflow & rejects sinking dependent StoreInst
+        ir_weno_uf = """
+        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
+        declare float @llvm.maximum.f32(float, float)
+        define float @k_uf(float %a, float %b, float %c) {
+        entry:
+          %p0 = call float @llvm.maximum.f32(float %a, float 0x3810000000000000)
+          %p1 = call float @llvm.maximum.f32(float %b, float 0x3810000000000000)
+          %p2 = call float @llvm.maximum.f32(float %c, float 0x3810000000000000)
+          %m0 = fmul float %p0, %p1
+          %m1 = fmul float %p1, %p2
+          %m2 = fmul float %p2, %p0
+          %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m0)
+          %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m1)
+          %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m2)
+          %s1 = fadd float %r0, %r1
+          %s2 = fadd float %s1, %r2
+          ret float %s2
+        }
+        """
+        m_uf = parse(LLVM.Module, ir_weno_uf)
+        r_uf = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m_uf; batch_size=3, only_positive_weno=true)
+        @test r_uf.batches == 0
+        @test r_uf.after == 3
+        LLVM.verify(m_uf); dispose(m_uf)
+
+        ir_weno_st = """
+        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
+        define float @k_wst(float* %out, float %a, float %b, float %c) {
+        entry:
+          %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %a)
+          store float %r0, float* %out, align 4
+          %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %b)
+          %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %c)
+          %s1 = fadd float %r1, %r2
+          ret float %s1
+        }
+        """
+        m_wst = parse(LLVM.Module, ir_weno_st)
+        r_wst = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m_wst; batch_size=3, only_positive_weno=false)
+        @test r_wst.batches == 0
+        @test r_wst.after == 3
+        LLVM.verify(m_wst); dispose(m_wst)
+
+        # 6e. SparseWarpDispatch hoists entry AllocaInsts and multiplies 2D maxntid=(16,16,1) -> 256
+        ir_sp2d = """
+        define ptx_kernel void @k_sp2d(float* %out) #0 {
+        entry:
+          %slot = alloca float, align 4
+          store float 1.0, float* %slot, align 4
+          %v = load float, float* %slot, align 4
+          store float %v, float* %out, align 4
+          ret void
+        }
+        attributes #0 = { "nvvm.maxntid"="16,16,1" }
+        """
+        m_sp2d = parse(LLVM.Module, ir_sp2d)
+        info_sp2d = GPUCompiler.SparseWarpDispatch.inject_sparse_warp_prologue!(m_sp2d; mode=:bitmask_1bit)
+        @test info_sp2d.block_size == 256
+        @test info_sp2d.warps_per_block == 8
+        k_fn = m_sp2d.functions["k_sp2d"]
+        bbs_sp = collect(LLVM.blocks(k_fn))
+        @test any(ins -> ins isa LLVM.AllocaInst, LLVM.instructions(bbs_sp[1]))
+        @test !any(bb -> any(ins -> ins isa LLVM.AllocaInst, LLVM.instructions(bb)), bbs_sp[2:end])
+        LLVM.verify(m_sp2d); dispose(m_sp2d)
+
+        # 6f. outline_post_early_exit_body! rejects non-empty ret_bb (e.g. PHI/tail-merged store)
+        body_adds = join(["  %v$(i) = fadd float %x, $(Float32(i))\n" for i in 1:10])
+        ir_out = """
+        define void @k_out_phi(i1 %c1, i1 %c2, i1 %c3, float %x, float* %out) {
+        entry:
+          br i1 %c1, label %ret_bb, label %chk2
+        chk2:
+          br i1 %c2, label %ret_bb, label %chk3
+        chk3:
+          br i1 %c3, label %ret_bb, label %b1
+        b1:
+          br label %b2
+        b2:
+          br label %b3
+        b3:
+          br label %b4
+        b4:
+          br label %b5
+        b5:
+          br label %b6
+        b6:
+        $(body_adds)  br label %ret_bb
+        ret_bb:
+          %rv = phi float [ 0.0, %entry ], [ 1.0, %chk2 ], [ 2.0, %chk3 ], [ %v10, %b6 ]
+          store float %rv, float* %out, align 4
+          ret void
+        }
+        """
+        m_out = parse(LLVM.Module, ir_out)
+        @test GPUCompiler.outline_post_early_exit_body!(m_out, m_out.functions["k_out_phi"];
+                                                        min_insts=5, min_frac=0.1) === nothing
+        LLVM.verify(m_out); dispose(m_out)
+    end
+end
+
 end
 end # NVPTX in LLVM.backends()
 

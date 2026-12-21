@@ -1054,6 +1054,20 @@ function julia_ir_passes(@nospecialize(job::CompilerJob))
     return passes
 end
 
+# Custom LLVM IR passes to run during PTX compilation (experimental).
+#
+# Back-ends or plugins can specialize `ptx_pre_opt_passes(job)` (run in
+# `finish_linked_module!`, before optimization and libdevice inlining) and
+# `ptx_finish_ir_passes(job)` (run in `finish_ir!` Stage 4, after byval/grid-constant
+# lowering and before cold-region outlining and streaming memory lowering).
+#
+# Each pre-opt pass is called as `pass!(job, mod)`.
+# Each finish-ir pass is called as `pass!(job, mod, entry)` and may return a
+# replacement `LLVM.Function` for `entry` (or `nothing` to keep `entry`).
+ptx_pre_opt_passes(@nospecialize(job::CompilerJob)) = ()
+ptx_finish_ir_passes(@nospecialize(job::CompilerJob)) = ()
+@public ptx_pre_opt_passes, ptx_finish_ir_passes
+
 # how much debuginfo to emit
 function llvm_debug_info(@nospecialize(job::CompilerJob))
     if job.config.debug_level == 0

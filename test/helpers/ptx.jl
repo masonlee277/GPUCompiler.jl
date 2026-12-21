@@ -94,6 +94,8 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     prec_sqrt=!fastmath, fma_contraction=true, lsr=true,
                     shared_recip=:none, system_atomics=true,
                     inline_helpers=false, target_aware_tm=true, llvmgpu_mid_o3=true,
+                    math_diet=:none, cold_outline=:none,
+                    dual_scalar_slp=false, sparse_warp=:none,
                     target_debuginfo::Bool=false,
                     patch::Bool=false,
                     exception_sites::Bool=false, opaque_strings::Bool=false,
@@ -106,6 +108,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                                  fastmath, ftz, prec_div, prec_sqrt,
                                  fma_contraction, lsr, shared_recip, system_atomics,
                                  inline_helpers, target_aware_tm, llvmgpu_mid_o3,
+                                 math_diet, cold_outline, dual_scalar_slp, sparse_warp,
                                  # `debuginfo` is the reflection keyword (`code_llvm`)
                                  debuginfo=target_debuginfo)
     params = CompilerParams(patch, exception_sites, opaque_strings, alias_classes,
