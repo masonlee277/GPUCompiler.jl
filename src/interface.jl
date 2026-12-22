@@ -1121,9 +1121,14 @@ julia_reference_addrspace(@nospecialize(job::CompilerJob)) = 0
 # post-runtime-intrinsic-lowering processing of the module
 finish_runtime_intrinsics!(@nospecialize(job::CompilerJob), mod::LLVM.Module) = false
 
-# final processing of the IR, right before validation and machine-code generation
+# final processing of the IR, right before the passes that packages registered, validation and
+# machine-code generation
 finish_ir!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::LLVM.Function) =
     entry
+
+# changes to a kernel that have to come behind the registered passes, as those couldn't analyze it
+# afterwards: e.g. moving code to functions of its own, or using assembly for loads and stores
+finish_kernel!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::LLVM.Function) = nothing
 
 # the errors that make a module invalid for this back-end. back-ends can also implement the
 # three-argument form, to record the calls that reach an error (see `record_callers!`)
