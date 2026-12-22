@@ -1,9 +1,8 @@
-# what passes ask about instructions
+# what passes ask about instructions, and about their operands, which can be any value
 
-function intrinsic_name(inst::LLVM.Instruction)
-    inst isa LLVM.CallInst && inst.called_operand isa LLVM.Function || return ""
-    return inst.called_operand.name
-end
+intrinsic_name(::Value) = ""
+intrinsic_name(inst::LLVM.CallInst) =
+    inst.called_operand isa LLVM.Function ? inst.called_operand.name : ""
 
 # instructions that only compute a value from their operands, and can be computed anywhere
 const PURE_INTRINSICS = ("llvm.fma.", "llvm.fmuladd.", "llvm.fabs.", "llvm.sqrt.", "llvm.copysign.",
