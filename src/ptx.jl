@@ -329,6 +329,9 @@ function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
     end
 
     if job.config.kernel
+        # constants live in the constant address space
+        is_enabled(job.config.target, "F18") && fold_constant_arguments!(job, mod, entry; addrspace=4)
+
         # mark `CGridConstant{T}` parameters as `byval align(64) readonly "nvvm.grid_constant"`
         # before `lower_byval` copies aggregates to stack. `grid_constant_pointer(x)` calls are
         # lowered later in `finish_ir!` after `RemoveJuliaAddrspacesPass` removes `addrspace(11)`.
@@ -656,6 +659,8 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     if target.math_diet !== :none
         apply_transcendental_diet_post_opt!(mod, target.math_diet; ftz=target.ftz)
     end
+    share_exact_divisions!(job, mod)
+    skip_division_scaling!(job, mod)
     if target.shared_recip !== :none
         shared_divisor_recip!(mod, target.shared_recip)
     end
@@ -769,6 +774,8 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
     @dispose builder=IRBuilder() begin
         for f in mod.functions
             isdeclaration(f) && continue
+            # erased at the end, as divisors that are quotients are looked up by their old value
+            replaced = LLVM.FDivInst[]
             dom_recips = Dict{LLVM.Value, Tuple{LLVM.Value, Union{Nothing,LLVM.Value}}}()
             def_bb_of(v) = v isa LLVM.Instruction ? LLVM.parent(v) : nothing
 
@@ -803,7 +810,7 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                             a = inst.operands[1]
                             q = emit_quotient!(builder, a, r, nd, inst)
                             replace_uses!(inst, q)
-                            erase!(inst)
+                            push!(replaced, inst)
                             n_rewritten += 1
                         end
                         continue
@@ -825,7 +832,8 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                         r, nd = first_div, nothing
                         start_idx = 2
                     else
-                        r, nd = emit_recip!(builder, d, first_div)
+                        # `d` itself may have been replaced, if it is a quotient
+                        r, nd = emit_recip!(builder, first_div.operands[2], first_div)
                         start_idx = 1
                     end
                     n_groups += 1
@@ -837,11 +845,12 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                         a = inst.operands[1]
                         q = emit_quotient!(builder, a, r, nd, inst)
                         replace_uses!(inst, q)
-                        erase!(inst)
+                        push!(replaced, inst)
                         n_rewritten += 1
                     end
                 end
             end
+            foreach(erase!, replaced)
         end
     end
     return (n_groups=n_groups, n_fdivs_rewritten=n_rewritten)
