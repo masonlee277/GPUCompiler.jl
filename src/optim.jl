@@ -70,7 +70,6 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, CleanupKernelStatePass(job))
             register!(pb, IRCEWithCleanupPass(job))
             register!(pb, AnnotateThrowBranchesPass())
-            register!(pb, FPRangeFoldPass(job))
             register!(pb, GPULowerJuliaAddrspacesPass(job))
             entry === nothing || begin
                 register!(pb, ArgumentAliasScopesPass(job, entry; export_streaming=false))
@@ -139,12 +138,6 @@ function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level;
         add!(mpm, "cgscc(inline)")
     end
     buildEarlyOptimizerPipeline(mpm, job, opt_level)
-    # drop guards against values that cannot occur, now that the functions with them are inlined
-    if opt_level >= 2 && folds_ranges(job.config.target)
-        add!(mpm, FunctionPassManager()) do fpm
-            add!(fpm, FPRangeFoldPass(job))
-        end
-    end
     # Pass 1: once inlining and SROA have exposed argument provenance, attach scoped
     # noalias + !invariant.load before loop/scalar/vector passes (without premature !nontemporal).
     if entry !== nothing && opt_level >= 2
