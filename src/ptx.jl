@@ -117,6 +117,9 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # under Windows, or Tegra GPUs before sm_72.
     system_atomics::Bool = true
 
+    # optional optimizations to leave out, see `is_enabled`
+    disable::String = default_disabled()
+
     # deprecated; remove with next major version
     exitable::Union{Nothing,Bool} = nothing
     unreachable::Union{Nothing,Bool} = nothing
@@ -150,6 +153,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.dual_scalar_slp, h)
     h = hash(target.sparse_warp, h)
     h = hash(target.system_atomics, h)
+    h = hash(target.disable, h)
 
     h
 end
@@ -292,6 +296,7 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.sparse_warp !== :none && print(io, ", sparse_warp=$(job.config.target.sparse_warp)")
     job.config.target.fastmath && print(io, ", fast math enabled")
     job.config.target.fma_contraction || print(io, ", FMA contraction disabled")
+    isempty(job.config.target.disable) || print(io, ", without ", job.config.target.disable)
 end
 
 const ptx_intrinsics = ("vprintf", "__assertfail", "malloc", "free")
@@ -537,6 +542,7 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
         apply_transcendental_diet_pre_opt!(mod, job.config.target.math_diet;
                                            ftz=job.config.target.ftz)
     end
+    split_ordinary_powers!(job, mod)
     # Custom pre-opt IR pass plugins
     for pass! in ptx_pre_opt_passes(job)
         pass!(job, mod)
@@ -553,6 +559,26 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
     end
     return
 end
+
+# Volta and Turing add a uniform base address and a 32-bit offset in the load or store itself.
+# For later architectures ptxas computes the address of every array, which takes a single
+# `IMAD.WIDE` if the 32-bit index is multiplied by the element size.
+offset_addressing(target::PTXCompilerTarget) = is_enabled(target, "F56") ?
+    OffsetAddressing(; register_offset=target.cap < v"8", max_immediate=2^23) : nothing
+
+groups_loads(target::PTXCompilerTarget) = is_enabled(target, "F93")
+limits_registers(target::PTXCompilerTarget) = target.maxregs !== nothing
+
+contracts_products(target::PTXCompilerTarget) = target.fma_contraction
+
+demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F56")
+
+# (the pass has to know which products the back-end fuses, and does only for this one)
+pairs_operations(target::PTXCompilerTarget) =
+    is_enabled(target, "F19") && target.backend === :nvptx && target.cap >= v"10.0" && target.ptx >= v"8.6"
+
+copy_assembly(::PTXCompilerTarget, width::Int) =
+    width == 64 ? ("mov.b64 \$0, \$1;", "=l,l") : ("mov.b32 \$0, \$1;", "=r,r")
 
 function optimize_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                           mod::LLVM.Module)
@@ -632,6 +658,10 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     if target.math_diet !== :none
         apply_transcendental_diet_post_opt!(mod, target.math_diet; ftz=target.ftz)
     end
+    share_exact_divisions!(job, mod)
+    skip_division_scaling!(job, mod)
+    drop_nan_guards!(job, mod)
+    split_minmax!(job, mod)
     if target.shared_recip !== :none
         shared_divisor_recip!(mod, target.shared_recip)
     end
@@ -647,6 +677,7 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
         new_entry = pass!(job, mod, entry)
         new_entry isa LLVM.Function && (entry = new_entry)
     end
+    pair_operations!(job, mod)
 
     # Stage 5: outline cold regions (post-early-exit body / inner SESE regions)
     if job.config.kernel && !job.config.only_entry && target.cold_outline !== :none
@@ -745,6 +776,8 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
     @dispose builder=IRBuilder() begin
         for f in mod.functions
             isdeclaration(f) && continue
+            # erased at the end, as divisors that are quotients are looked up by their old value
+            replaced = LLVM.FDivInst[]
             dom_recips = Dict{LLVM.Value, Tuple{LLVM.Value, Union{Nothing,LLVM.Value}}}()
             def_bb_of(v) = v isa LLVM.Instruction ? LLVM.parent(v) : nothing
 
@@ -779,7 +812,7 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                             a = inst.operands[1]
                             q = emit_quotient!(builder, a, r, nd, inst)
                             replace_uses!(inst, q)
-                            erase!(inst)
+                            push!(replaced, inst)
                             n_rewritten += 1
                         end
                         continue
@@ -801,7 +834,8 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                         r, nd = first_div, nothing
                         start_idx = 2
                     else
-                        r, nd = emit_recip!(builder, d, first_div)
+                        # `d` itself may have been replaced, if it is a quotient
+                        r, nd = emit_recip!(builder, first_div.operands[2], first_div)
                         start_idx = 1
                     end
                     n_groups += 1
@@ -813,11 +847,12 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                         a = inst.operands[1]
                         q = emit_quotient!(builder, a, r, nd, inst)
                         replace_uses!(inst, q)
-                        erase!(inst)
+                        push!(replaced, inst)
                         n_rewritten += 1
                     end
                 end
             end
+            foreach(erase!, replaced)
         end
     end
     return (n_groups=n_groups, n_fdivs_rewritten=n_rewritten)
