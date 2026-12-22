@@ -757,6 +757,14 @@ offset_addressing(@nospecialize(target::AbstractCompilerTarget)) = nothing
 # looking through a value.
 copy_assembly(@nospecialize(target::AbstractCompilerTarget), width::Int) = nothing
 
+# The 64-bit integers in the kernel's arguments that are known to be between -2^30 and 2^30, as a
+# vector of `(arg, offset)` tuples that locate them like `kernel_argument_alias_classes` does.
+# Like the reach, this needs to be part of the job's params.
+kernel_argument_small_integers(@nospecialize(job::CompilerJob)) = nothing
+
+# Whether 32-bit integer arithmetic is cheaper than 64-bit arithmetic.
+demotes_integers(@nospecialize(target::AbstractCompilerTarget)) = false
+
 # Does the target need to pass kernel arguments by value?
 pass_by_value(@nospecialize(job::CompilerJob)) = true
 

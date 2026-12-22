@@ -565,6 +565,8 @@ end
 offset_addressing(target::PTXCompilerTarget) = is_enabled(target, "F56") ?
     OffsetAddressing(; register_offset=target.cap < v"8", max_immediate=2^23) : nothing
 
+demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F19")
+
 copy_assembly(::PTXCompilerTarget, width::Int) =
     width == 64 ? ("mov.b64 \$0, \$1;", "=l,l") : ("mov.b32 \$0, \$1;", "=r,r")
 

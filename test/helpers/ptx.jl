@@ -15,12 +15,14 @@ struct CompilerParams <: AbstractCompilerParams
     streaming_stores::Any
     l2_256b_loads::Any
     argument_reach::Any
+    small_integers::Any
     CompilerParams(patch::Bool=false, exception_sites::Bool=false,
                    opaque_strings::Bool=false, alias_classes=nothing,
                    invariant_loads=false, streaming_stores=false,
-                   l2_256b_loads=false, argument_reach=nothing) =
+                   l2_256b_loads=false, argument_reach=nothing, small_integers=nothing) =
         new(patch, exception_sites, opaque_strings, alias_classes,
-            invariant_loads, streaming_stores, l2_256b_loads, argument_reach)
+            invariant_loads, streaming_stores, l2_256b_loads, argument_reach,
+            small_integers)
 end
 
 PTXCompilerJob = CompilerJob{PTXCompilerTarget,CompilerParams}
@@ -35,6 +37,8 @@ GPUCompiler.kernel_argument_l2_256b_loads(@nospecialize(job::PTXCompilerJob)) =
     job.config.params.l2_256b_loads
 GPUCompiler.kernel_argument_reach(@nospecialize(job::PTXCompilerJob)) =
     job.config.params.argument_reach
+GPUCompiler.kernel_argument_small_integers(@nospecialize(job::PTXCompilerJob)) =
+    job.config.params.small_integers
 
 # the NVVM back-end needs libNVVM from CUDA 13.5+. jobs target Blackwell (sm_100) by
 # default, for which libNVVM reads current bitcode without `-nvvm-latest`.
@@ -105,6 +109,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     exception_sites::Bool=false, opaque_strings::Bool=false,
                     alias_classes=nothing, invariant_loads=false,
                     streaming_stores=false, l2_256b_loads=false, argument_reach=nothing,
+                    small_integers=nothing,
                     disable=GPUCompiler.default_disabled(), kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
@@ -118,7 +123,8 @@ function create_job(@nospecialize(func), @nospecialize(types);
                                  # `debuginfo` is the reflection keyword (`code_llvm`)
                                  debuginfo=target_debuginfo)
     params = CompilerParams(patch, exception_sites, opaque_strings, alias_classes,
-                            invariant_loads, streaming_stores, l2_256b_loads, argument_reach)
+                            invariant_loads, streaming_stores, l2_256b_loads, argument_reach,
+                            small_integers)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
     CompilerJob(source, config), kwargs
 end
