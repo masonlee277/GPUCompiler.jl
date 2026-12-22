@@ -83,8 +83,8 @@ end
     JuliaContext() do ctx
         # (with or without the type that pointers point to, depending on the version of LLVM)
         pointer_to(space) = string(LLVM.PointerType(LLVM.Int8Type(), space))
-        function transformed(pass!, value)
-            mod = parse(LLVM.Module, replace(kernel(value), "i8*" => pointer_to(1)))
+        function transformed(pass!, ir)
+            mod = parse(LLVM.Module, replace(ir, "i8*" => pointer_to(1)))
             mod.datalayout = GPUCompiler.llvm_datalayout(job.config.target)
             pass!(job, mod, "kernel")
             LLVM.verify(mod)
@@ -93,12 +93,22 @@ end
             return ir
         end
         for value in ("undef", "poison", "ptrtoint ($(pointer_to(3)) @memory to i64)")
-            ir = transformed(GPUCompiler.demote_integers!, value)
+            ir = transformed(GPUCompiler.demote_integers!, kernel(value))
             @test occursin("icmp slt i32 ", ir)     # the two sizes
             @test occursin("phi i32 ", ir)          # only the lower half is needed
             @test occursin("icmp slt i64 %least", ir)
-            ir = transformed(GPUCompiler.narrow_argument_offsets!, value)
+            ir = transformed(GPUCompiler.narrow_argument_offsets!, kernel(value))
             @test occursin("trunc i64 %x to i32", ir)
         end
+
+        # the lower half of a frozen value
+        ir = transformed(GPUCompiler.demote_integers!, """
+            define void @kernel({ i64 } %state, i8* %a, i64 %n, i64 %m) {
+              %frozen = freeze i64 %n
+              %low = trunc i64 %frozen to i8
+              store i8 %low, i8* %a
+              ret void
+            }""")
+        @test occursin("freeze i32 ", ir)
     end
 end

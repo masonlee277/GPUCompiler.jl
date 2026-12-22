@@ -225,7 +225,7 @@ function narrow!(d::IntegerDemoter, v::Value)
           v isa LLVM.AndInst ? and!(b, operands...) :
           v isa LLVM.OrInst ? or!(b, operands...) :
           v isa LLVM.XorInst ? xor!(b, operands...) :
-          v isa LLVM.FreezeInst ? freeze!(b, operands...) :
+          v isa LLVM.FreezeInst ? LLVM.freeze!(b, operands...) :
           select!(b, icmp!(b, minmax_predicate(v), operands...), operands...)
     return d.narrowed[v] = new
 end
