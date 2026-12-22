@@ -300,30 +300,6 @@ end
     end
 end
 
-@testset "32-bit array offsets" begin
-    mod = @eval module $(gensym())
-        using Core: LLVMPtr
-        const Ptr32 = LLVMPtr{Float32,1}
-        id_x() = ccall("llvm.amdgcn.workitem.id.x", llvmcall, Int32, ())
-        function stencil(a::Ptr32, b::Ptr32, j::Int, stride::Int)
-            n = id_x() + stride * j
-            unsafe_store!(a, unsafe_load(b, n + 1, Val(4)) - unsafe_load(b, n - 1, Val(4)), n, Val(4))
-            return
-        end
-    end
-    types = Tuple{mod.Ptr32, mod.Ptr32, Int, Int}
-    options = (; kernel=true, dev_isa="gfx942", argument_reach=[(2, 0, 31), (3, 0, 31)])
-
-    # loads and stores add an unsigned offset to a scalar base, so that starts 2 GiB earlier
-    ir = sprint(io -> GCN.code_llvm(io, mod.stencil, types; raw=true, options...))
-    @test count(r"getelementptr i8, i8 addrspace\(1\)\* %\S+, i64 -2147483648\b", ir) == 2
-    scalar_bases(; kwargs...) =
-        count(r"global_(load|store)\w* [^\n]*s\[\d+:\d+\]",
-              sprint(io -> GCN.code_native(io, mod.stencil, types; options..., kwargs...)))
-    @test scalar_bases() == 3
-    @test scalar_bases(; disable="F56") == 0
-end
-
 @testset "bounds errors" begin
     mod = @eval module $(gensym())
         function kernel()

@@ -2639,20 +2639,9 @@ end
     @test !occursin("rcp.approx.ftz.f32", ptx_mk)
     @test !occursin("div.rn.f32", ptx_mk)
 
-    # 3. Streaming stores (`st.global.L1::no_allocate.L2::cache_hint`) & L2::256B loads
+    # 3. Streaming stores (`st.global.L1::no_allocate.L2::cache_hint`) & L2::256B loads:
     if backend === :nvptx
-        ptx_st = sprint(io -> PTX.code_native(io, mod.stream_kernel,
-                                              Tuple{mod.Buf, mod.Buf};
-                                              backend, cap=v"9.0", ptx=v"8.0", kernel=true,
-                                              alias_classes=[(2, 0, 1), (3, 0, 2)],
-                                              invariant_loads=true,
-                                              streaming_stores=[1],
-                                              l2_256b_loads=[2]))
-        @test occursin("createpolicy.fractional.L2::evict_first.b64", ptx_st)
-        @test occursin("st.global.L1::no_allocate.L2::cache_hint", ptx_st)
-        @test occursin("ld.global.nc.L2::256B", ptx_st)
-
-        # 4. 32B alignment guard & WAW safety on sm_100 paired v8 streaming stores
+        # 32B alignment guard & WAW safety on sm_100 paired v8 streaming stores
         LLVM.Context() do ctx
             function _mk_pair_mod(align1::Int, with_waw::Bool)
                 waw_line = with_waw ? "  store float 0.0, float addrspace(1)* %q, align 4, !alias.scope !2\n" : ""
@@ -2827,35 +2816,6 @@ end
     @test occursin("__sparse_warp_mask", ir_sp)
     @test occursin("sparse_warp_entry", ir_sp)
     @test occursin("ld.global.nc.u32", ir_sp)
-
-    # 5. Custom IR-pass plugin hooks (ptx_pre_opt_passes & ptx_finish_ir_passes)
-    pre_hits = Ref(0)
-    post_hits = Ref(0)
-    mod_hook = @eval module $(gensym())
-        using ..GPUCompiler
-        import ..PTX
-        struct HookParams <: AbstractCompilerParams
-            pre_hits::Base.RefValue{Int}
-            post_hits::Base.RefValue{Int}
-        end
-        GPUCompiler.runtime_module(::CompilerJob{PTXCompilerTarget,HookParams}) = PTX.PTXTestRuntime
-        function GPUCompiler.ptx_pre_opt_passes(job::CompilerJob{PTXCompilerTarget,HookParams})
-            hits = job.config.params.pre_hits
-            return ((j, m) -> (hits[] += 1; nothing),)
-        end
-        function GPUCompiler.ptx_finish_ir_passes(job::CompilerJob{PTXCompilerTarget,HookParams})
-            hits = job.config.params.post_hits
-            return ((j, m, e) -> (hits[] += 1; nothing),)
-        end
-        kernel(p::Ptr{Float32}, x::Float32) = (unsafe_store!(p, x + 1f0); return)
-    end
-    src_h = GPUCompiler.methodinstance(typeof(mod_hook.kernel), Tuple{Ptr{Float32},Float32}, Base.get_world_counter())
-    cfg_h = GPUCompiler.CompilerConfig(PTXCompilerTarget(; cap=v"9.0", ptx=v"8.0", backend),
-                                       mod_hook.HookParams(pre_hits, post_hits); kernel=true)
-    job_h = GPUCompiler.CompilerJob(src_h, cfg_h)
-    GPUCompiler.code_llvm(devnull, job_h)
-    @test pre_hits[] == 1
-    @test post_hits[] == 1
 
     # 6. Soundness regressions for transcendental diet, outliner, DualScalarSLP, and SparseWarpDispatch
     LLVM.Context() do ctx

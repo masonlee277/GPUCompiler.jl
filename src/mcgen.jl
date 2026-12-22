@@ -1,30 +1,32 @@
 # machine code generation
 
+# Drop what is dead. With `simplify`, first replace instructions by existing values or constants.
+#
+# This runs after target finalization (`finish_ir!`) and registered passes, whose output must reach
+# the back-end as it is: e.g. index narrowing would be undone by InstCombine widening the arithmetic
+# again. So nothing here combines or canonicalizes instructions.
+function clean_up!(mod::LLVM.Module; simplify::Bool=false)
+    @dispose pb=PassBuilder() begin
+        if simplify
+            add!(pb, FunctionPassManager()) do fpm
+                add!(fpm, InstSimplifyPass())
+                # not just DCE, as the address `phi`s and `select`s of folded loads can form dead
+                # cycles that would keep the relocation slots alive
+                add!(fpm, ADCEPass())
+            end
+        end
+        add!(pb, GlobalDCEPass())
+        add!(pb, StripDeadPrototypesPass())
+        run!(pb, mod)
+    end
+    return
+end
+
 # Finalize the module for backend emission by collecting and lowering all live relocations.
 function prepare_execution!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
                             relocs::Relocations=Relocations())
-    # This runs after target finalization (`finish_ir!`), whose output must reach the back-end
-    # as it is: e.g. index narrowing would be undone by InstCombine widening the arithmetic
-    # again. So only fold the loads from relocation slots (see `fold_merged_constant_loads!`),
-    # simplify instructions to existing values or constants, and drop what is dead (with ADCE,
-    # as the address `phi`s and `select`s of folded loads can form dead cycles that would keep
-    # the slots alive); nothing combines or canonicalizes instructions here.
-    function cleanup(; simplify=false)
-        @dispose pb=PassBuilder() begin
-            if simplify
-                add!(pb, FunctionPassManager()) do fpm
-                    add!(fpm, InstSimplifyPass())
-                    add!(fpm, ADCEPass())
-                end
-            end
-            add!(pb, GlobalDCEPass())
-            add!(pb, StripDeadPrototypesPass())
-            run!(pb, mod)
-        end
-    end
-
     # Clean up first so only live relocations get lowered.
-    cleanup()
+    clean_up!(mod)
     prune_dead_relocations!(mod, relocs)
 
     # Linking left one DICompileUnit per linked module; fold the copies so the debug-info
@@ -48,7 +50,7 @@ function prepare_execution!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
 
     # Fold constants exposed by eager lowering, and drop globals the lowering left dead.
     fold_merged_constant_loads!(mod)
-    cleanup(; simplify=true)
+    clean_up!(mod; simplify=true)
 
     has_unresolved_cglobal_loads(mod, relocs) &&
         error("Unresolved cglobal load after relocation lowering")

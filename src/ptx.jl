@@ -544,10 +544,6 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
                                            ftz=job.config.target.ftz)
     end
     split_ordinary_powers!(job, mod)
-    # Custom pre-opt IR pass plugins
-    for pass! in ptx_pre_opt_passes(job)
-        pass!(job, mod)
-    end
     # Decoupled FTZ: allow IEEE 0.5-ULP normal-float FTZ (`div.rn.ftz.f32`)
     # independently of monolithic `fastmath` algebraic reassociation.
     if job.config.target.ftz
@@ -560,26 +556,6 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
     end
     return
 end
-
-# Volta and Turing add a uniform base address and a 32-bit offset in the load or store itself.
-# For later architectures ptxas computes the address of every array, which takes a single
-# `IMAD.WIDE` if the 32-bit index is multiplied by the element size.
-offset_addressing(target::PTXCompilerTarget) = is_enabled(target, "F56") ?
-    OffsetAddressing(; register_offset=target.cap < v"8", max_immediate=2^23) : nothing
-
-groups_loads(target::PTXCompilerTarget) = is_enabled(target, "F93")
-limits_registers(target::PTXCompilerTarget) = target.maxregs !== nothing
-
-contracts_products(target::PTXCompilerTarget) = target.fma_contraction
-
-demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F56")
-
-# (the pass has to know which products the back-end fuses, and does only for this one)
-pairs_operations(target::PTXCompilerTarget) =
-    is_enabled(target, "F19") && target.backend === :nvptx && target.cap >= v"10.0" && target.ptx >= v"8.6"
-
-copy_assembly(::PTXCompilerTarget, width::Int) =
-    width == 64 ? ("mov.b64 \$0, \$1;", "=l,l") : ("mov.b32 \$0, \$1;", "=r,r")
 
 function optimize_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                           mod::LLVM.Module)
@@ -655,14 +631,10 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
         lower_grid_constant_pointers!(mod, entry)
     end
 
-    # Stage 4: transcendental diet + shared-divisor recip + div.full (no-ftz) + dual-scalar SLP + custom passes
+    # Stage 4: transcendental diet + shared-divisor recip + div.full (no-ftz) + dual-scalar SLP
     if target.math_diet !== :none
         apply_transcendental_diet_post_opt!(mod, target.math_diet; ftz=target.ftz)
     end
-    share_exact_divisions!(job, mod)
-    skip_division_scaling!(job, mod)
-    drop_nan_guards!(job, mod)
-    split_minmax!(job, mod)
     if target.shared_recip !== :none
         shared_divisor_recip!(mod, target.shared_recip)
     end
@@ -674,24 +646,11 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
         DualScalarSLP.merge_twin_predicate_diamonds!(entry)
         DualScalarSLP.dual_scalar_pack!(mod; pack_selects=true, pack_phis=true)
     end
-    for pass! in ptx_finish_ir_passes(job)
-        new_entry = pass!(job, mod, entry)
-        new_entry isa LLVM.Function && (entry = new_entry)
-    end
-    pair_operations!(job, mod)
 
-    # Stage 5: outline cold regions (post-early-exit body / inner SESE regions)
-    if job.config.kernel && !job.config.only_entry && target.cold_outline !== :none
-        apply_cold_region_outliner!(mod, entry; mode=target.cold_outline)
-    end
-
-    # Stage 6: lower proven write-only streaming stores (`STG.E.NA desc[UR4]`) & read-only `L2::256B` loads
-    if job.config.kernel
-        lower_ptx_streaming_mem!(job, mod, entry)
-        if target.sparse_warp !== :none
-            info = SparseWarpDispatch.inject_sparse_warp_prologue!(mod; mode=target.sparse_warp)
-            entry = mod.functions[info.fn_name]
-        end
+    # Stage 5: skip the warps without work
+    if target.sparse_warp !== :none && job.config.kernel
+        info = SparseWarpDispatch.inject_sparse_warp_prologue!(mod; mode=target.sparse_warp)
+        entry = mod.functions[info.fn_name]
     end
 
     return entry

@@ -144,7 +144,7 @@ end
 
 const CONFIG_KWARGS = [:kernel, :name, :entry_abi, :always_inline, :opt_level,
                        :debug_level, :libraries, :optimize, :cleanup, :validate, :strip,
-                       :kernel_param_budget]
+                       :kernel_param_budget, :passes]
 
 """
     CompilerConfig(target, params; kernel=true, entry_abi=:specfunc, name=nothing,
@@ -182,6 +182,8 @@ Several keyword arguments can be used to customize the compilation process:
    (default: `nothing`, for no limit). Large aggregate arguments that don't fit are passed
    through memory instead, if the target supports that, see [`ParamSpillPlan`](@ref).
    Requires the `:specfunc` entry ABI.
+- `passes`: the names of the passes to run besides GPUCompiler's own, separated by commas
+   (default: those that are registered and on, see [`register_passes!`](@ref)).
 """
 struct CompilerConfig{T,P}
     target::T
@@ -199,6 +201,7 @@ struct CompilerConfig{T,P}
     validate::Bool
     strip::Bool
     kernel_param_budget::Union{Nothing,Int}
+    passes::String
 
     # internal
     toplevel::Bool
@@ -212,7 +215,8 @@ struct CompilerConfig{T,P}
                             always_inline=false, opt_level=2,
                             debug_level=Base.JLOptions().debug_level, optimize=toplevel,
                             libraries=toplevel, cleanup=toplevel, validate=toplevel,
-                            strip=false, kernel_param_budget=nothing, only_entry=false)
+                            strip=false, kernel_param_budget=nothing,
+                            passes=enabled_passes[], only_entry=false)
         if entry_abi ∉ (:specfunc, :func)
             error("Unknown entry_abi=$entry_abi")
         end
@@ -230,7 +234,8 @@ struct CompilerConfig{T,P}
         new{typeof(target), typeof(params)}(target, params, kernel, name, entry_abi,
                                             always_inline, opt_level, debug_level, libraries,
                                             optimize, cleanup, validate, strip,
-                                            kernel_param_budget, toplevel, only_entry, owner)
+                                            kernel_param_budget, optimize ? passes : "",
+                                            toplevel, only_entry, owner)
     end
 end
 
@@ -241,8 +246,8 @@ function CompilerConfig(cfg::CompilerConfig; target=cfg.target, params=cfg.param
                         debug_level=cfg.debug_level, libraries=cfg.libraries,
                         optimize=cfg.optimize, cleanup=cfg.cleanup,
                         validate=cfg.validate, strip=cfg.strip,
-                        kernel_param_budget=cfg.kernel_param_budget, toplevel=cfg.toplevel,
-                        only_entry=cfg.only_entry)
+                        kernel_param_budget=cfg.kernel_param_budget, passes=cfg.passes,
+                        toplevel=cfg.toplevel, only_entry=cfg.only_entry)
     # deriving a non-toplevel job disables certain features
     # XXX: should we keep track if any of these were set explicitly in the first place?
     #      see how PkgEval does that.
@@ -254,7 +259,7 @@ function CompilerConfig(cfg::CompilerConfig; target=cfg.target, params=cfg.param
     end
     CompilerConfig(target, params; kernel, entry_abi, name, always_inline, opt_level,
                    debug_level, libraries, optimize, cleanup, validate, strip,
-                   kernel_param_budget, toplevel, only_entry)
+                   kernel_param_budget, passes, toplevel, only_entry)
 end
 
 function Base.show(io::IO, @nospecialize(cfg::CompilerConfig{T})) where {T}
@@ -277,6 +282,7 @@ function Base.hash(cfg::CompilerConfig, h::UInt)
     h = hash(cfg.validate, h)
     h = hash(cfg.strip, h)
     h = hash(cfg.kernel_param_budget, h)
+    h = hash(cfg.passes, h)
     h = hash(cfg.toplevel, h)
     h = hash(cfg.only_entry, h)
     # `cache_owner` deliberately is not hashed: its target/params/inlining components were
@@ -737,47 +743,10 @@ kernel_argument_l2_256b_loads(@nospecialize(job::CompilerJob)) = false
 # they need to be part of the job's params.
 kernel_argument_reach(@nospecialize(job::CompilerJob)) = nothing
 
-# How a target adds the offset of an array element to the address of the array. Used to pick
-# the form of offsets that are known to fit in 32 bits (see `kernel_argument_reach`).
-Base.@kwdef struct OffsetAddressing
-    # whether loads and stores can add a 32-bit byte offset in a register to a 64-bit address.
-    # without this, every array gets its own address from a widening multiply-add
-    register_offset::Bool
-    # whether that offset can also be a (signed) 64-bit one
-    wide_offset::Bool = true
-    # loads and stores can add constants from `-max_immediate` up to `max_immediate`
-    max_immediate::Int
-end
-
-# Returns `nothing` for targets that shouldn't use 32-bit offsets.
-offset_addressing(@nospecialize(target::AbstractCompilerTarget)) = nothing
-
-# Inline assembly and constraints of an instruction that copies a register of `width` bits, and
-# that the assembler removes. Returns `nothing` if the back-end doesn't need to be kept from
-# looking through a value.
-copy_assembly(@nospecialize(target::AbstractCompilerTarget), width::Int) = nothing
-
-# The same for a base address that all threads of a wavefront share.
-base_copy_assembly(@nospecialize(target::AbstractCompilerTarget)) = nothing
-
 # The 64-bit integers in the kernel's arguments that are known to be between -2^30 and 2^30, as a
 # vector of `(arg, offset)` tuples that locate them like `kernel_argument_alias_classes` does.
 # Like the reach, this needs to be part of the job's params.
 kernel_argument_small_integers(@nospecialize(job::CompilerJob)) = nothing
-
-# Whether to bring the loads of a block together, for an assembler that keeps the order of loads,
-# stores and long computations.
-groups_loads(@nospecialize(target::AbstractCompilerTarget)) = false
-
-# Whether kernels have to make do with fewer registers than the hardware has.
-limits_registers(@nospecialize(target::AbstractCompilerTarget)) = false
-
-# Whether the back-end fuses products with the sums that use them, even if these aren't marked with
-# `contract`.
-contracts_products(@nospecialize(target::AbstractCompilerTarget)) = false
-
-# Whether 32-bit integer arithmetic is cheaper than 64-bit arithmetic.
-demotes_integers(@nospecialize(target::AbstractCompilerTarget)) = false
 
 # Does the target need to pass kernel arguments by value?
 pass_by_value(@nospecialize(job::CompilerJob)) = true
@@ -1104,20 +1073,6 @@ function julia_ir_passes(@nospecialize(job::CompilerJob))
     end
     return passes
 end
-
-# Custom LLVM IR passes to run during PTX compilation (experimental).
-#
-# Back-ends or plugins can specialize `ptx_pre_opt_passes(job)` (run in
-# `finish_linked_module!`, before optimization and libdevice inlining) and
-# `ptx_finish_ir_passes(job)` (run in `finish_ir!` Stage 4, after byval/grid-constant
-# lowering and before cold-region outlining and streaming memory lowering).
-#
-# Each pre-opt pass is called as `pass!(job, mod)`.
-# Each finish-ir pass is called as `pass!(job, mod, entry)` and may return a
-# replacement `LLVM.Function` for `entry` (or `nothing` to keep `entry`).
-ptx_pre_opt_passes(@nospecialize(job::CompilerJob)) = ()
-ptx_finish_ir_passes(@nospecialize(job::CompilerJob)) = ()
-@public ptx_pre_opt_passes, ptx_finish_ir_passes
 
 # how much debuginfo to emit
 function llvm_debug_info(@nospecialize(job::CompilerJob))
