@@ -239,7 +239,8 @@ end
 function share_exact_divisions!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLVM.Module)
     target = job.config.target
     target.prec_div == 2 && !target.fastmath && target.shared_recip === :none || return
-    share, ranges = is_enabled(target, "F37"), is_enabled(target, "F54")
+    share = is_enabled(target, "F37")
+    ranges = is_enabled(target, "F54") && is_enabled(target, "F54range")
     share || ranges || return
     for f in mod.functions
         isdeclaration(f) || share_exact_divisions!(f; share, ranges)
