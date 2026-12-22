@@ -46,5 +46,5 @@
     # only if both sizes are known to be small
     @test occursin(r"icmp \w+ i64", code(mod.count!; small_integers=[(3, 0)]))
     @test wide(code(mod.count!; small_integers=nothing)) > 0
-    @test wide(code(mod.count!; disable="F19")) > 0
+    @test wide(code(mod.count!; disable="F56")) > 0
 end

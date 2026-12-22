@@ -18,10 +18,11 @@
 
     # pairs of operations are only made on request
     @test !has_pairs(nothing, nothing)
-    @test has_pairs(nothing, "F19P")
-    @test !has_pairs("F19", "F19P")
-    @test !has_pairs("F19P", nothing)
+    @test has_pairs(nothing, "F19")
+    @test !has_pairs("F19", "F19")
 
-    @test settings(GPUCompiler.default_disabled, "F56, F57", nothing) == "F56,F57,F19P"
-    @test settings(GPUCompiler.default_disabled, "F56, F57", "F19P") == "F56,F57"
+    @test settings(GPUCompiler.default_disabled, "F56, F57", nothing) == "F56,F57,F19"
+    @test settings(GPUCompiler.default_disabled, "F56, F57", "F19") == "F56,F57"
+    @test settings(() -> GPUCompiler.is_enabled("F56"), nothing, nothing)
+    @test !settings(() -> GPUCompiler.is_enabled("F56"), "F57, F56", nothing)
 end

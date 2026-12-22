@@ -573,12 +573,11 @@ without_block_size(target::PTXCompilerTarget) =
     PTXCompilerTarget(; (name => getfield(target, name) for name in fieldnames(PTXCompilerTarget)
                          if !(name in (:minthreads, :maxthreads)))...)
 
-demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F19")
+demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F56")
 
 # (the pass has to know which products the back-end fuses, and does only for this one)
 pairs_operations(target::PTXCompilerTarget) =
-    is_enabled(target, "F19") && is_enabled(target, "F19P") && target.backend === :nvptx &&
-    target.cap >= v"10.0" && target.ptx >= v"8.6"
+    is_enabled(target, "F19") && target.backend === :nvptx && target.cap >= v"10.0" && target.ptx >= v"8.6"
 
 copy_assembly(::PTXCompilerTarget, width::Int) =
     width == 64 ? ("mov.b64 \$0, \$1;", "=l,l") : ("mov.b32 \$0, \$1;", "=r,r")

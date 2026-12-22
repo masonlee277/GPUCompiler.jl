@@ -95,7 +95,7 @@ base_copy_assembly(::GCNCompilerTarget) = ("", "=s,0")
 
 reuses_loop_values(target::GCNCompilerTarget) = is_enabled(target, "F73")
 
-demotes_integers(target::GCNCompilerTarget) = is_enabled(target, "F19")
+demotes_integers(target::GCNCompilerTarget) = is_enabled(target, "F56")
 
 function finish_module!(@nospecialize(job::CompilerJob{GCNCompilerTarget}),
                         mod::LLVM.Module, entry::LLVM.Function)
