@@ -48,3 +48,57 @@
     @test wide(code(mod.count!; small_integers=nothing)) > 0
     @test wide(code(mod.count!; disable="F56")) > 0
 end
+
+@testset "integers without a value" begin
+    # LLVM makes them for variables that aren't set on every path, and for addresses
+    kernel(value) = """
+        @memory = external addrspace(3) global i8
+        declare i64 @llvm.smin.i64(i64, i64)
+        define void @kernel({ i64 } %state, i8* %a, i64 %n, i64 %m) {
+        top:
+          %less = icmp slt i64 %n, %m
+          br i1 %less, label %then, label %join
+        then:
+          %sum = add i64 %n, %m
+          br label %join
+        join:
+          %x = phi i64 [ $value, %top ], [ %sum, %then ]
+          %y = phi i64 [ $value, %top ], [ %sum, %then ]
+          %least = call i64 @llvm.smin.i64(i64 %x, i64 %m)
+          %found = icmp slt i64 %least, %n
+          %low = trunc i64 %y to i32
+          %seven = icmp eq i32 %low, 7
+          %either = or i1 %found, %seven
+          %stored = zext i1 %either to i8
+          %p = getelementptr i8, i8* %a, i64 %x
+          store i8 %stored, i8* %p
+          %compared = icmp slt i64 %n, $value
+          %also_stored = zext i1 %compared to i8
+          store i8 %also_stored, i8* %a
+          ret void
+        }"""
+    f(a, n, m) = nothing
+    job, _ = PTX.create_job(f, Tuple{Core.LLVMPtr{Int8,1},Int,Int}; kernel=true, cap=v"9.0",
+                            ptx=v"8.0", small_integers=[(3, 0), (4, 0)], argument_reach=[(2, 0, 31)])
+    JuliaContext() do ctx
+        # (with or without the type that pointers point to, depending on the version of LLVM)
+        pointer_to(space) = string(LLVM.PointerType(LLVM.Int8Type(), space))
+        function transformed(pass!, value)
+            mod = parse(LLVM.Module, replace(kernel(value), "i8*" => pointer_to(1)))
+            mod.datalayout = GPUCompiler.llvm_datalayout(job.config.target)
+            pass!(job, mod, "kernel")
+            LLVM.verify(mod)
+            ir = string(mod)
+            LLVM.dispose(mod)
+            return ir
+        end
+        for value in ("undef", "poison", "ptrtoint ($(pointer_to(3)) @memory to i64)")
+            ir = transformed(GPUCompiler.demote_integers!, value)
+            @test occursin("icmp slt i32 ", ir)     # the two sizes
+            @test occursin("phi i32 ", ir)          # only the lower half is needed
+            @test occursin("icmp slt i64 %least", ir)
+            ir = transformed(GPUCompiler.narrow_argument_offsets!, value)
+            @test occursin("trunc i64 %x to i32", ir)
+        end
+    end
+end
