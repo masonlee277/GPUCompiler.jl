@@ -300,6 +300,28 @@ end
     end
 end
 
+@testset "uniform work-item ids" begin
+    mod = @eval module $(gensym())
+        id_y() = ccall("llvm.amdgcn.workitem.id.y", llvmcall, Int32, ())
+        id_z() = ccall("llvm.amdgcn.workitem.id.z", llvmcall, Int32, ())
+        kernel(p) = (unsafe_store!(p, id_y() + 8 * id_z()); return)
+    end
+    lanes(shape; dev_isa="gfx942", kwargs...) =
+        count("call i32 @llvm.amdgcn.readfirstlane",
+              sprint(io -> GCN.code_llvm(io, mod.kernel, Tuple{Ptr{Int32}}; kernel=true, dev_isa,
+                                         minthreads=shape, maxthreads=shape, kwargs...)))
+
+    # a wavefront of 64 work-items only has a single y if x is a multiple of that
+    @test lanes((64, 4, 1)) == 2
+    @test lanes((32, 4, 1)) == 1
+    @test lanes((16, 2, 2)) == 0
+    # the product of the dimensions doesn't tell
+    @test lanes(256) == 0
+    # GFX11 has wavefronts of 32 work-items
+    @test lanes((32, 4, 1); dev_isa="gfx1100") == 2
+    @test lanes((64, 4, 1); disable="F57") == 0
+end
+
 @testset "bounds errors" begin
     mod = @eval module $(gensym())
         function kernel()

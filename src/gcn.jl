@@ -122,6 +122,7 @@ function finish_ir!(
 
     if job.config.kernel
         entry = add_kernarg_address_spaces!(job, mod, entry)
+        read_uniform_ids!(job, entry)
 
         # optimize after address space rewriting: propagate addrspace(4) through
         # the addrspacecast chains, then clean up newly-exposed opportunities
