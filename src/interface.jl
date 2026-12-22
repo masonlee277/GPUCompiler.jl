@@ -768,6 +768,13 @@ kernel_argument_small_integers(@nospecialize(job::CompilerJob)) = nothing
 # Whether loops keep values that their next iteration needs again in registers.
 reuses_loop_values(@nospecialize(target::AbstractCompilerTarget)) = false
 
+# Whether to bring the loads of a block together, for an assembler that keeps the order of loads,
+# stores and long computations.
+groups_loads(@nospecialize(target::AbstractCompilerTarget)) = false
+
+# Whether kernels have to make do with fewer registers than the hardware has.
+limits_registers(@nospecialize(target::AbstractCompilerTarget)) = false
+
 # Whether the back-end fuses products with the sums that use them, even if these aren't marked with
 # `contract`.
 contracts_products(@nospecialize(target::AbstractCompilerTarget)) = false
