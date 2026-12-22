@@ -82,7 +82,6 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             run!(pb, mod, tm)
         end
         optimize_module!(job, mod)
-        reuse_loop_values!(job, mod, entry)
         narrow_argument_offsets!(job, mod, entry)
         demote_integers!(job, mod, entry)
         run!(DeadArgumentEliminationPass(), mod, tm)

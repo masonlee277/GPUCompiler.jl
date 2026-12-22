@@ -93,8 +93,6 @@ offset_addressing(target::GCNCompilerTarget) = is_enabled(target, "F56") ?
 # (the back-end would move the constant of a biased base to the offset, and add them in VGPRs)
 base_copy_assembly(::GCNCompilerTarget) = ("", "=s,0")
 
-reuses_loop_values(target::GCNCompilerTarget) = is_enabled(target, "F73")
-
 demotes_integers(target::GCNCompilerTarget) = is_enabled(target, "F56")
 
 function finish_module!(@nospecialize(job::CompilerJob{GCNCompilerTarget}),
@@ -129,7 +127,6 @@ function finish_ir!(
 
     if job.config.kernel
         entry = add_kernarg_address_spaces!(job, mod, entry)
-        read_uniform_ids!(job, entry)
 
         # optimize after address space rewriting: propagate addrspace(4) through
         # the addrspacecast chains, then clean up newly-exposed opportunities

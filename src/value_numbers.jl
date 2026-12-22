@@ -45,8 +45,45 @@ function value_key(n::ValueNumbers, v::Value)
     return is_pure(v) || v isa LLVM.LoadInst ? operation() : v
 end
 
-number_leaves(n::ValueNumbers, form::LinearForm) =
-    numbered_terms(n.forms, form, leaf -> value_number(n, leaf))
+# the key of an operation on operands with these numbers
+function operation_key(inst::LLVM.Instruction, operands::Vector{Int}; with_flags::Bool=true)
+    is_comparison = inst isa Union{LLVM.ICmpInst,LLVM.FCmpInst}
+    details = is_comparison ? inst.predicate :
+              inst isa LLVM.CallInst ? intrinsic_name(inst) :
+              inst isa Union{LLVM.ExtractValueInst,LLVM.InsertValueInst} ? collect(inst.indices) :
+              inst isa LLVM.GetElementPtrInst ? string(inst.source_element_type) : nothing
+    if is_comparison && operands[1] > operands[2]
+        details = LLVM.swapped_predicate(inst.predicate)
+        operands = reverse(operands)
+    elseif is_commutative(inst)
+        operands = [sort(operands[1:2]); operands[3:end]]
+    end
+    flags = with_flags && LLVM.supports_fast_math(inst) ? NamedTuple(inst.fast_math) : nothing
+    return (inst.opcode, string(inst.value_type), details, flags, operands)
+end
+
+is_commutative(::LLVM.Instruction) = false
+is_commutative(::Union{LLVM.FAddInst,LLVM.FMulInst,LLVM.AddInst,LLVM.MulInst,LLVM.AndInst,
+                       LLVM.OrInst,LLVM.XorInst}) = true
+is_commutative(inst::LLVM.CallInst) = startswith(intrinsic_name(inst), r"llvm\.(fma|fmuladd)\.")
+
+function is_leaf(form::LinearForm)
+    length(form.terms) == 1 || return false
+    product, c = only(form.terms)
+    return length(product) == 1 && c == 1
+end
+
+form_key(width::Int, terms) = (:integer, width, sort!([p => c for (p, c) in terms if c != 0]))
+
+# the terms of a form, with the numbers of its leaves
+function number_leaves(n::ValueNumbers, form::LinearForm)
+    terms = Dict{Vector{Int},Int64}()
+    for (product, c) in form.terms
+        numbers = sort!([value_number(n, n.forms.leaves[leaf]) for leaf in product])
+        terms[numbers] = get(terms, numbers, Int64(0)) + c
+    end
+    return terms
+end
 
 # Phis start from the same value and, if they are counters, take the same steps.
 function phi_key(n::ValueNumbers, phi::LLVM.PHIInst)

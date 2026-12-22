@@ -565,13 +565,7 @@ end
 offset_addressing(target::PTXCompilerTarget) = is_enabled(target, "F56") ?
     OffsetAddressing(; register_offset=target.cap < v"8", max_immediate=2^23) : nothing
 
-reuses_loop_values(target::PTXCompilerTarget) = is_enabled(target, "F73")
-
 contracts_products(target::PTXCompilerTarget) = target.fma_contraction
-
-without_block_size(target::PTXCompilerTarget) =
-    PTXCompilerTarget(; (name => getfield(target, name) for name in fieldnames(PTXCompilerTarget)
-                         if !(name in (:minthreads, :maxthreads)))...)
 
 demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F56")
 

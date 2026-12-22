@@ -1762,20 +1762,6 @@ end
         PTX.code_native(mod.entry, Tuple{Int64}; backend, kernel=true, minthreads=42)
     end
 
-    # which isn't the size of the blocks of a kernel that it launches
-    launcher = @eval module $(gensym())
-        using ..GPUCompiler
-        child() = return
-        function parent(out::Ptr{Ptr{Cvoid}})
-            unsafe_store!(out, GPUCompiler.deferred_codegen(Val(typeof(child)), Val(Tuple{})))
-            return
-        end
-    end
-    asm = sprint(io -> PTX.code_native(io, launcher.parent, Tuple{Ptr{Ptr{Cvoid}}}; backend,
-                                       kernel=true, minthreads=42, dump_module=true))
-    @test occursin(r"\.entry \S*child", asm)
-    @test count(".reqntid 42, 1, 1", asm) == 1
-
     @test @filecheck begin
         @check ".minnctapersm 42"
         PTX.code_native(mod.entry, Tuple{Int64}; backend, kernel=true, blocks_per_sm=42)

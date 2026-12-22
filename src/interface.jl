@@ -81,9 +81,6 @@ syncscope_memory(@nospecialize(target::AbstractCompilerTarget)) = false
 
 dwarf_version(target::AbstractCompilerTarget) = Int32(4) # It seems every target supports v4 bar cuda
 
-# the target for a kernel that is launched with thread blocks of any size
-without_block_size(@nospecialize(target::AbstractCompilerTarget)) = target
-
 # If your target performs nested compilation, this function should reconstruct your target with a new inner target
 nest_target(target::AbstractCompilerTarget, parent::AbstractCompilerTarget) = target
 
@@ -767,9 +764,6 @@ base_copy_assembly(@nospecialize(target::AbstractCompilerTarget)) = nothing
 # vector of `(arg, offset)` tuples that locate them like `kernel_argument_alias_classes` does.
 # Like the reach, this needs to be part of the job's params.
 kernel_argument_small_integers(@nospecialize(job::CompilerJob)) = nothing
-
-# Whether loops keep values that their next iteration needs again in registers.
-reuses_loop_values(@nospecialize(target::AbstractCompilerTarget)) = false
 
 # Whether the back-end fuses products with the sums that use them, even if these aren't marked with
 # `contract`.
