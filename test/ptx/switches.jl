@@ -21,8 +21,9 @@
     @test has_pairs(nothing, "F19")
     @test !has_pairs("F19", "F19")
 
-    @test settings(GPUCompiler.default_disabled, "F56, F93", nothing) == "F56,F93,F19,F28,F76"
-    @test settings(GPUCompiler.default_disabled, "F56, F93", "F19") == "F56,F93,F28,F76"
+    optional = GPUCompiler.OFF_BY_DEFAULT
+    @test settings(GPUCompiler.default_disabled, "F56, F93", nothing) == join(["F56", "F93", optional...], ',')
+    @test settings(GPUCompiler.default_disabled, "F56, F93", "F19") == join(["F56", "F93", setdiff(optional, ["F19"])...], ',')
     @test settings(() -> GPUCompiler.is_enabled("F56"), nothing, nothing)
     @test !settings(() -> GPUCompiler.is_enabled("F56"), "F93, F56", nothing)
 end
