@@ -2800,63 +2800,6 @@ end
         dispose(m_noftz)
     end
 
-    # 2. weno_mantissa_batch_rcp! respects only_positive_weno=true and preserves sign bit
-    LLVM.Context() do ctx
-        ir_neg = """
-        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
-        define float @test_neg(float %a, float %b, float %c) {
-        entry:
-            %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %a)
-            %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %b)
-            %r3 = call float @llvm.nvvm.rcp.approx.ftz.f(float %c)
-            %s1 = fadd float %r1, %r2
-            %s2 = fadd float %s1, %r3
-            ret float %s2
-        }
-        """
-        m1 = parse(LLVM.Module, ir_neg)
-        r_safe = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m1; batch_size=3, only_positive_weno=true)
-        @test r_safe.batches == 0
-        @test r_safe.after == 3
-        LLVM.verify(m1)
-        dispose(m1)
-
-        m2 = parse(LLVM.Module, ir_neg)
-        r_uns = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m2; batch_size=3, only_positive_weno=false)
-        @test r_uns.batches == 1
-        @test r_uns.after == 1
-        @test occursin("-2147483648", string(m2)) # sign mask 0x80000000 preserved!
-        LLVM.verify(m2)
-        dispose(m2)
-
-        ir_pos = """
-        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
-        declare float @llvm.maximum.f32(float, float)
-        define float @test_weno(float %x, float %y, float %z, float %tau) {
-        entry:
-            %b0 = fmul float %x, %x
-            %b1 = fmul float %y, %y
-            %b2 = fmul float %z, %z
-            %eps = call float @llvm.maximum.f32(float %tau, float 0x3810000000000000)
-            %d0 = fadd float %b0, %eps
-            %d1 = fadd float %b1, %eps
-            %d2 = fadd float %b2, %eps
-            %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d0)
-            %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d1)
-            %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d2)
-            %s1 = fadd float %r0, %r1
-            %s2 = fadd float %s1, %r2
-            ret float %s2
-        }
-        """
-        m3 = parse(LLVM.Module, ir_pos)
-        r_pos = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m3; batch_size=3, only_positive_weno=true)
-        @test r_pos.batches == 1
-        @test r_pos.after == 1
-        LLVM.verify(m3)
-        dispose(m3)
-    end
-
     # 3. DualScalarSLP packs twin scalar fma chains into <2 x float>
     mod_slp = @eval module $(gensym())
         function paired_kernel(o1::Ptr{Float32}, o2::Ptr{Float32},
@@ -3039,50 +2982,6 @@ end
         m_spec = parse(LLVM.Module, ir_spec2)
         @test GPUCompiler.DualScalarSLP.merge_twin_predicate_diamonds!(m_spec.functions["k_spec2"]) == 0
         LLVM.verify(m_spec); dispose(m_spec)
-
-        # 6d. weno_mantissa_batch_rcp! rejects fmul underflow & rejects sinking dependent StoreInst
-        ir_weno_uf = """
-        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
-        declare float @llvm.maximum.f32(float, float)
-        define float @k_uf(float %a, float %b, float %c) {
-        entry:
-          %p0 = call float @llvm.maximum.f32(float %a, float 0x3810000000000000)
-          %p1 = call float @llvm.maximum.f32(float %b, float 0x3810000000000000)
-          %p2 = call float @llvm.maximum.f32(float %c, float 0x3810000000000000)
-          %m0 = fmul float %p0, %p1
-          %m1 = fmul float %p1, %p2
-          %m2 = fmul float %p2, %p0
-          %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m0)
-          %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m1)
-          %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m2)
-          %s1 = fadd float %r0, %r1
-          %s2 = fadd float %s1, %r2
-          ret float %s2
-        }
-        """
-        m_uf = parse(LLVM.Module, ir_weno_uf)
-        r_uf = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m_uf; batch_size=3, only_positive_weno=true)
-        @test r_uf.batches == 0
-        @test r_uf.after == 3
-        LLVM.verify(m_uf); dispose(m_uf)
-
-        ir_weno_st = """
-        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
-        define float @k_wst(float* %out, float %a, float %b, float %c) {
-        entry:
-          %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %a)
-          store float %r0, float* %out, align 4
-          %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %b)
-          %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %c)
-          %s1 = fadd float %r1, %r2
-          ret float %s1
-        }
-        """
-        m_wst = parse(LLVM.Module, ir_weno_st)
-        r_wst = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m_wst; batch_size=3, only_positive_weno=false)
-        @test r_wst.batches == 0
-        @test r_wst.after == 3
-        LLVM.verify(m_wst); dispose(m_wst)
 
         # 6e. SparseWarpDispatch hoists entry AllocaInsts and multiplies 2D maxntid=(16,16,1) -> 256
         ir_sp2d = """

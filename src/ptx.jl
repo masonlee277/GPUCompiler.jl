@@ -84,7 +84,8 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # fused, as on the CPU, so results can match the CPU's bit for bit.
     fma_contraction::Bool = true
 
-    # Per-module LoopStrengthReduce toggle (lsr=false avoids counter-productive Thomas loop unrolling)
+    # Per-module LoopStrengthReduce toggle (lsr=false avoids counter-productive unrolling
+    # of loops that carry values from one iteration to the next)
     lsr::Bool = true
 
     # Shared-divisor reciprocal CSE pass:
@@ -709,7 +710,7 @@ function _declare_pure_intrinsic!(mod::LLVM.Module, name::String, ft::LLVM.Funct
     end
 end
 
-## SharedDivisorRecipPass (`0-ULP*` / `<=1-ULP` Branchless Tridiagonal Reciprocal)
+## SharedDivisorRecipPass (`0-ULP*` / `<=1-ULP` Branchless Reciprocal of a Repeated Divisor)
 #
 # Detects same-BB (and SSA-dominated cross-BB) multiple `fdiv float` instructions sharing
 # the exact same divisor `d`.
@@ -2243,7 +2244,7 @@ end
 # path), keeping their operands live across both paths, and raise register use enough that
 # launches of large blocks that work with NVPTX fail.
 function optimize_nvvm!(mod::LLVM.Module, target::PTXCompilerTarget=PTXCompilerTarget(cap=v"7.0"))
-    # Selective LSR: skip on loop-carried vertical tridiagonal sweeps (`lsr=false`)
+    # Selective LSR: skip on loops that carry values between iterations (`lsr=false`)
     target.lsr || return mod
     @dispose pb=PassBuilder() begin
         add!(pb, FunctionPassManager()) do fpm
