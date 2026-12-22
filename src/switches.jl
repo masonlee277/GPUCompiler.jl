@@ -1,0 +1,25 @@
+# turning off optional optimizations, by the identifiers in a comma-separated list
+#
+# The list is part of the compiler target, and thus of every cache key, so that code compiled
+# with other settings is never reused. It is read from the environment when a target is
+# created, and can be overridden with the `disable` keyword of the target. (Set it before Julia
+# starts: launching a kernel again doesn't create a new target.)
+
+# These are only on if AEOLUS_INFRA_ENABLE lists them. Short powers (F28) and math functions that are
+# more accurate than those of the device library (F76) change the bits of results.
+#
+# Device functions without branches (F18) and powers of ordinary numbers (F72) act before the
+# optimizer, so for every new kernel, compare the fused products of its PTX with and without them.
+const OFF_BY_DEFAULT = ("F28", "F76")
+
+listed_names(variable) = filter(!isempty, strip.(split(get(ENV, variable, ""), ',')))
+
+default_disabled() = join([listed_names("AEOLUS_INFRA_DISABLE");
+                           setdiff(OFF_BY_DEFAULT, listed_names("AEOLUS_INFRA_ENABLE"))], ',')
+
+is_enabled(id::String, disabled::String=default_disabled()) =
+    !any(name -> strip(name) == id, eachsplit(disabled, ','))
+
+# (targets without a `disable` field have nothing to leave out)
+is_enabled(target::AbstractCompilerTarget, id::String) =
+    !hasproperty(target, :disable) || is_enabled(id, target.disable)
