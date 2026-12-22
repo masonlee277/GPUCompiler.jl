@@ -86,6 +86,10 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # fused, as on the CPU, so results can match the CPU's bit for bit.
     fma_contraction::Bool = true
 
+    # are products fused before any optimization (see `fuse_products!`)? if so, the back-end
+    # rounds all other operations explicitly, whatever `fma_contraction` is.
+    fuse_products::Bool = !("F95" in strip.(split(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')))
+
     # Per-module LoopStrengthReduce toggle (lsr=false avoids counter-productive unrolling
     # of loops that carry values from one iteration to the next)
     lsr::Bool = true
@@ -146,6 +150,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.prec_div, h)
     h = hash(target.prec_sqrt, h)
     h = hash(target.fma_contraction, h)
+    h = hash(target.fuse_products, h)
     h = hash(target.lsr, h)
     h = hash(target.shared_recip, h)
     h = hash(target.inline_helpers, h)
@@ -298,9 +303,13 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.dual_scalar_slp && print(io, ", dual_scalar_slp")
     job.config.target.sparse_warp !== :none && print(io, ", sparse_warp=$(job.config.target.sparse_warp)")
     job.config.target.fastmath && print(io, ", fast math enabled")
+    job.config.target.fuse_products || print(io, ", products fused by the back-end")
     job.config.target.fma_contraction || print(io, ", FMA contraction disabled")
     isempty(job.config.target.disable) || print(io, ", without ", job.config.target.disable)
 end
+
+# may the back-end and `ptxas` choose products to fuse?
+contracts_products(target::PTXCompilerTarget) = target.fma_contraction && !target.fuse_products
 
 const ptx_intrinsics = ("vprintf", "__assertfail", "malloc", "free")
 isintrinsic(@nospecialize(job::CompilerJob{PTXCompilerTarget}), fn::String) =
@@ -311,6 +320,9 @@ isintrinsic(@nospecialize(job::CompilerJob{PTXCompilerTarget}), fn::String) =
 
 function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                         mod::LLVM.Module, entry::LLVM.Function)
+    # before `optimize!` changes operands, and before libdevice is linked
+    job.config.target.fuse_products && fuse_products!(mod)
+
     # tell NVVMReflect whether to flush denormals; this mirrors what Clang does
     # for `-fcuda-flush-denormals-to-zero` and is the only `__nvvm_reflect` key
     # LLVM's NVVMReflectPass honors besides `__CUDA_ARCH`. only emit it on the
@@ -1891,6 +1903,7 @@ end
 
 const LLVMGPU_LIB_PATH = Ref{String}("")
 const LLVMGPU_HANDLE = Ref{Ptr{Cvoid}}(C_NULL)
+const LLVMGPU_CONTRACTS_PRODUCTS = Ref(true)    # the library takes this once, for all kernels
 const LLVMGPU_LOCK = ReentrantLock()
 const LLVMGPU_CL_INITIALIZED = Ref{Bool}(false)
 
@@ -1931,7 +1944,8 @@ function _find_llvmgpu_path()::Union{Nothing,String}
     return nothing
 end
 
-function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path())
+function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path();
+                         contracts_products::Bool=true)
     h = LLVMGPU_HANDLE[]
     h != C_NULL && return h
     Base.@lock LLVMGPU_LOCK begin
@@ -1947,7 +1961,7 @@ function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path())
         # Disable legacy CodeGen LSR once on this RTLD_LOCAL library handle so
         # `LLVMTargetMachineEmitToMemoryBuffer` never forces LSR globally; per-module
         # `PassBuilder` (`LLVMRunPasses`) then controls `loop-reduce` strictly per job!
-        argv = String["llvmgpu", "-nvptx-fma-level=2", "-disable-lsr"]
+        argv = String["llvmgpu", "-nvptx-fma-level=$(contracts_products ? 2 : 0)", "-disable-lsr"]
         cargs = [Base.unsafe_convert(Cstring, s) for s in argv]
         err_ref = Ref{Cstring}(C_NULL)
         fn = Libdl.dlsym(h, :LLVMParseCommandLineOptionsWithError; throw_error=false)
@@ -1964,6 +1978,7 @@ function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path())
             end
         end
         LLVMGPU_CL_INITIALIZED[] = true
+        LLVMGPU_CONTRACTS_PRODUCTS[] = contracts_products
         LLVMGPU_HANDLE[] = h
         return h
     end
@@ -2081,6 +2096,7 @@ end
 @unlocked function mcgen(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                          mod::LLVM.Module, format=LLVM.CodeGenFileType.Assembly)
     target = job.config.target
+    target.fuse_products && forbid_contraction!(mod)
     if target.backend === :nvvm
         if format == LLVM.CodeGenFileType.Object
             return nvvm_codegen(job, mod; lto=true)
@@ -2092,12 +2108,13 @@ end
                  object code (LTO-IR) requires the NVVM back-end (`backend=:nvvm`).""")
     end
     if target.backend === :llvmgpu
-        if !target.fma_contraction
-            @debug "libLLVMGPU back-end does not support per-job `fma_contraction=false`; falling back to :nvptx back-end."
-        elseif _find_llvmgpu_path() !== nothing
-            return llvmgpu_codegen(job, mod)
-        else
+        if _find_llvmgpu_path() === nothing
             @warn "libLLVMGPU shared library not found (set ENV[\"GPUCOMPILER_LIBLLVMGPU_PATH\"] or load LLVMGPU_jll); falling back to :nvptx back-end." maxlog=1
+        else
+            contracts = contracts_products(target)
+            _ensure_llvmgpu(; contracts_products=contracts)
+            LLVMGPU_CONTRACTS_PRODUCTS[] == contracts && return llvmgpu_codegen(job, mod)
+            @warn "libLLVMGPU was loaded for kernels that $(contracts ? "don't " : "")let the back-end fuse products, so the :nvptx back-end compiles this one: $(job.source)"
         end
     end
 
@@ -2115,7 +2132,7 @@ end
         options = Ref(NVPTXCompileOptions(Base.unsafe_convert(Cstring, cpu),
                                           target.ptx.major, target.ptx.minor,
                                           Int === Int64, #=opt_level=# 2,
-                                          target.fma_contraction, #=verbose=# true))
+                                          contracts_products(target), #=verbose=# true))
         external_compile(backend, bitcode(mod), options,
                          "Failed to compile to PTX with the NVPTX back-end")
     end
@@ -2160,7 +2177,7 @@ function nvvm_options(@nospecialize(job::CompilerJob{PTXCompilerTarget}))
         push!(options, target.prec_div <= 1 ? "-prec-div=0" : "-prec-div=1")
         push!(options, target.prec_sqrt ? "-prec-sqrt=1" : "-prec-sqrt=0")
     end
-    target.fma_contraction || push!(options, "-fma=0")
+    contracts_products(target) || push!(options, "-fma=0")
 
     # the debug info itself comes from the module's metadata (see `llvm_debug_info`), so
     # these flags only mirror what `nvcc -lineinfo` and `nvcc -G` pass to libNVVM's `cicc`.

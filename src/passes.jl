@@ -1,27 +1,20 @@
 # passes over the LLVM IR of a kernel that other packages add to the compiler
 
 """
-    KernelPass(name, pass!; on=true, needs="", reference=false)
+    KernelPass(name, pass!; on=true)
 
 A pass for [`register_passes!`](@ref). `pass!(job, mod, entry)` changes the optimized module
 `mod`, in which `entry` is the function to compile. If it leaves the module alone, it can return
 the reason as a `String`.
 
 The `name` is a switch: a pass doesn't run if `AEOLUS_INFRA_DISABLE` lists it, and one that isn't
-`on` by default only runs if `AEOLUS_INFRA_ENABLE` does. Passes can share a name. A pass that
-`needs` an earlier one is left out for kernels that the earlier one left alone.
-
-The code that all other passes have to be equivalent to is what is left with only the `reference`
-passes. A pass that has to know that code makes it with [`run_reference_passes!`](@ref).
+`on` by default only runs if `AEOLUS_INFRA_ENABLE` does. Passes can share a name.
 """
 struct KernelPass
     name::String
     run!::Any
     on::Bool
-    needs::String
-    reference::Bool
-    KernelPass(name, run!; on=true, needs="", reference=false) =
-        new(name, run!, on, needs, reference)
+    KernelPass(name, run!; on=true) = new(name, run!, on)
 end
 
 is_enabled(pass::KernelPass) = is_enabled(pass.name) &&
@@ -82,11 +75,8 @@ function run_passes!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::L
     outcomes = Pair{String,String}[]
     for registered in registered_passes[]
         pass = registered.pass
-        needed = isempty(pass.needs) ? "ran" : get(Dict(outcomes), pass.needs, "not registered")
         outcome = if !runs_pass(job, pass.name)
             "off"
-        elseif needed != "ran"
-            "needs $(pass.needs): $needed"
         else
             reason = run_pass!(registered, job, mod, entry)
             reason isa String ? reason : "ran"
@@ -96,23 +86,4 @@ function run_passes!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::L
     return outcomes
 end
 
-"""
-    run_reference_passes!(job, mod, entry; behind)
-
-Finish a copy of the module like the compiler finishes the module itself, but of the passes behind
-the ones named `behind`, only run those that are on and were registered as `reference`. Code that is
-generated from the copy is what the kernel would be without the others.
-"""
-function run_reference_passes!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
-                               entry::LLVM.Function; behind::String)
-    passes = registered_passes[]
-    first = findfirst(p -> p.pass.name == behind, passes)
-    for registered in passes[first+1:end]
-        registered.pass.reference && runs_pass(job, registered.pass.name) &&
-            run_pass!(registered, job, mod, entry)
-    end
-    job.config.kernel && finish_kernel!(job, mod, entry)
-    return clean_up!(mod; simplify=true)
-end
-
-@public KernelPass, register_passes!, runs_pass, run_reference_passes!
+@public KernelPass, register_passes!, runs_pass
