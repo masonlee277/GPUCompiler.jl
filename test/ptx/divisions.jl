@@ -1,4 +1,4 @@
-using GPUCompiler: share_exact_divisions!
+using GPUCompiler: share_exact_divisions!, skip_division_scaling!
 
 @testset "divisor that is a quotient" begin
     # the inner division is replaced first, while the outer one is still to be done
@@ -95,4 +95,70 @@ end
     # fast divisions have a cheaper lowering
     n, ir = divide(replace(shared, "fdiv float" => "fdiv afn float"))
     @test n == 0
+end
+
+@testset "division without scaling" begin
+    skip(ir) = transform_function(skip_division_scaling!, ir)
+    n, ir = skip("""
+        define float @f(float %a, float %b, float %d, float %e) {
+          %x = fdiv float %a, %d
+          %y = fdiv float %b, %e
+          %z = fdiv float %x, %d
+          %s = fadd float %z, %y
+          ret float %s
+        }""")
+    @test n == 3
+    # one reciprocal for each divisor, and one check for all of them
+    @test occurrences(r"call float @llvm.nvvm.rcp.approx.ftz.f", ir) == 2
+    @test occurrences(r"br i1", ir) == 1
+    # the other block repeats the divisions
+    @test occurrences(r"= fdiv ", ir) == 3
+    @test occurrences(r"= phi float", ir) == 2
+
+    # what comes between two divisions is repeated too, if it uses a quotient
+    chain(between) = """
+        define float @f(float* %p, float %a, float %d) {
+          %x = fdiv float %a, %d
+          $between
+          %y = fdiv float %u, %a
+          ret float %y
+        }"""
+    n, ir = skip(chain("%u = fadd float %x, 1.0"))
+    @test n == 2
+    @test occurrences(r"= fadd ", ir) == 2
+    # the replaced divisions use the first result, and what follows the merged one
+    n, ir = skip("""
+        define float @f(float %a, float %d, i1 %again) {
+        entry:
+          br label %loop
+        loop:
+          %s = phi float [ %a, %entry ], [ %u, %loop ]
+          %x = fdiv float %s, %d
+          %u = fadd float %x, 1.0
+          %y = fdiv float %u, %a
+          %v = fadd float %u, %y
+          br i1 %again, label %loop, label %exit
+        exit:
+          ret float %v
+        }""")
+    @test n == 2
+    # but memory is not accessed with a quotient that may be wrong
+    n, ir = skip(chain("%i = fptosi float %x to i64\n%q = getelementptr float, float* %p, i64 %i\n%u = load float, float* %q"))
+    @test n == 0
+
+    # a single division, or one that flushes subnormals, is left alone
+    single = "define float @f(float %a, float %d) {\n %x = fdiv float %a, %d\n ret float %x\n}"
+    @test first(skip(single)) == 0
+    flushed = replace(chain("%u = fadd float %x, 1.0"), ") {" => ") \"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" {")
+    @test first(skip(flushed)) == 0
+
+    # only if the precision of `div.full` was asked for
+    division = @eval module $(gensym())
+        kernel(a, b, d) = a / d + b / d
+    end
+    reciprocals(; kwargs...) = occurrences("rcp.approx.ftz", sprint(io -> PTX.code_native(io, division.kernel, NTuple{3,Float32}; kwargs...)))
+    @test reciprocals(prec_div=1) == 1
+    @test reciprocals(prec_div=1, disable="F54div") == 0
+    @test reciprocals(prec_div=1, disable="F54") == 0
+    @test reciprocals(prec_div=2, disable="F37") == 0
 end

@@ -638,6 +638,7 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
         apply_transcendental_diet_post_opt!(mod, target.math_diet; ftz=target.ftz)
     end
     share_exact_divisions!(job, mod)
+    skip_division_scaling!(job, mod)
     if target.shared_recip !== :none
         shared_divisor_recip!(mod, target.shared_recip)
     end
