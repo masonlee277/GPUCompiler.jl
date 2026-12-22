@@ -61,6 +61,7 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, GPULowerPTLSPass(job))
             register!(pb, GPULowerGCFramePass(job, relocs))
             register!(pb, DemoteTagLoadsPass())
+            register!(pb, StripReferenceArgumentMetadataPass(entry))
             register!(pb, GPUInternalizeRuntimePass(job))
             register!(pb, GPULinkLibrariesPass(job))
             register!(pb, GPUFinishRuntimeIntrinsicsPass(job))
@@ -97,9 +98,36 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
     return
 end
 
+# Strip the const-region metadata of loads from arguments that are passed by reference.
+#
+# Julia passes an aggregate as a pointer in the `Derived` address space (11), and tags the loads from
+# it as reads of constant memory that no stack slot aliases. Once the callee is inlined, that pointer is
+# a stack slot of the caller (JuliaLang/julia#44285). The alias scopes become false too: the inliner clones
+# them, but Julia's scopes are not distinct nodes, so a clone is the same scope as the caller's.
+#
+# The metadata stays on accesses through pointers in other address spaces, e.g. to device arrays or to
+# the return slot, and in the function named `entry`, which is never inlined.
+function strip_reference_argument_metadata!(mod::LLVM.Module, entry::Union{Nothing,String})
+    changed = false
+    for f in mod.functions
+        f.name == entry && continue
+        for param in f.parameters
+            T = param.value_type
+            T isa LLVM.PointerType && T.addrspace == 11 || continue
+            changed |= strip_julia_const_region_metadata_from_derived_uses!(param)
+        end
+    end
+    return changed
+end
+StripReferenceArgumentMetadataPass(entry) =
+    ModulePass("GPUStripReferenceArgumentMetadata",
+               mod -> strip_reference_argument_metadata!(mod, entry))
+
 function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level;
                              entry::Union{Nothing,String}=nothing)
     buildEarlySimplificationPipeline(mpm, job, opt_level)
+    # before the first inliner; back-ends such as libNVVM also inline what is left after this pipeline
+    add!(mpm, StripReferenceArgumentMetadataPass(entry))
     add!(mpm, AlwaysInlinerPass())
     if opt_level >= 2 && !uses_julia_runtime(job) &&
        job.config.target isa PTXCompilerTarget && job.config.target.inline_helpers
