@@ -578,13 +578,13 @@ function transfer(a::FPRangeAnalysis, inst::LLVM.Instruction, bb::LLVM.BasicBloc
     r = if inst isa LLVM.FNegInst
         range_neg(range_at(a, inst.operands[1], bb))
     elseif inst isa LLVM.FAddInst
-        range_add(operand(1), operand(2); fused=any(is_product, inst.operands))
+        range_add(operand(1), operand(2); fused=any(is_product_or_negative, inst.operands))
     elseif inst isa LLVM.FSubInst
         x, y = operand(1), operand(2)
         if inst.operands[1] == inst.operands[2]
             FPRange(0f0, 0f0, 0f0, x.nan | (largest_magnitude(x) == Inf32), false)
         else
-            range_add(x, range_neg(y); fused=any(is_product, inst.operands))
+            range_add(x, range_neg(y); fused=any(is_product_or_negative, inst.operands))
         end
     elseif inst isa LLVM.FMulInst
         inst.operands[1] == inst.operands[2] ? range_square(operand(1)) :
@@ -620,8 +620,8 @@ function transfer(a::FPRangeAnalysis, inst::LLVM.Instruction, bb::LLVM.BasicBloc
     return flushed(r, ftz)
 end
 
-without_sign(v::LLVM.Value) = v isa LLVM.FNegInst ? without_sign(v.operands[1]) : v
-is_product(v::LLVM.Value) = without_sign(v) isa LLVM.FMulInst
+without_negation(v::LLVM.Value) = v isa LLVM.FNegInst ? without_negation(v.operands[1]) : v
+is_product_or_negative(v::LLVM.Value) = without_negation(v) isa LLVM.FMulInst
 
 # bounds that a value growing in a loop is widened to, so that the analysis ends
 const WIDENING_BOUNDS = (0f0, floatmin(Float32), 1f-18, 1f0, 1f18, floatmax(Float32), Inf32)
@@ -648,7 +648,7 @@ Compute the range of every `float` in `f`. Query the result with `range_at`.
 function analyze_ranges(f::LLVM.Function, domtree::LLVM.DomTree;
                         ftz::Bool=flushes_subnormals(f))
     a = FPRangeAnalysis(ftz, Dict{LLVM.Value,FPRange}(), Dict{LLVM.Value,Vector{RangeFact}}(), domtree)
-    blocks = [bb for bb in reverse_postorder(f)]
+    blocks = [bb for bb in blocks_in_reverse_postorder(f)]
     for bb in blocks
         branch = LLVM.terminator(bb)
         (branch isa LLVM.BrInst && LLVM.isconditional(branch)) || continue
@@ -687,7 +687,7 @@ function analyze_ranges(f::LLVM.Function, domtree::LLVM.DomTree;
     return a
 end
 
-function reverse_postorder(f::LLVM.Function)
+function blocks_in_reverse_postorder(f::LLVM.Function)
     order = LLVM.BasicBlock[]
     seen = Set{LLVM.BasicBlock}()
     entry = first(f.blocks)
@@ -845,7 +845,7 @@ function keep_separations!(replacements::Dict{LLVM.Value,LLVM.Value}, f::LLVM.Fu
         for bb in f.blocks, inst in bb.instructions
             (inst isa LLVM.FAddInst || inst isa LLVM.FSubInst) && is_f32(inst) || continue
             for x in inst.operands
-                is_product(x) && continue
+                is_product_or_negative(x) && continue
                 used = Set{LLVM.Value}()
                 becomes = without_replaced(x, replacements, edges, folded, used)
                 becomes isa LLVM.FMulInst && union!(causes, used)

@@ -92,6 +92,34 @@ end
     @test n == 4
     @test occurrences(r"br i1", ir) == 2
 
+    # a product that is fused into a sum stays in its block
+    n, ir = divide("""
+        define float @f(float %a, float %b, float %d) {
+          %p = fmul float %a, %b
+          %n = fneg float %p
+          %x = fdiv float %a, %d
+          %s = fadd float %x, %p
+          %y = fdiv float %b, %d
+          %t = fadd float %y, %n
+          %r = fsub float %s, %t
+          ret float %r
+        }""")
+    @test n == 2
+    rest = last(split(ir, r"\n\d*:"))
+    @test occurrences("= fmul float %a, %b", ir) == occurrences("= fmul float %a, %b", rest) == 2
+    @test occurrences("= fneg float %p", rest) == 1
+    # but not if something else uses it, as it isn't fused then
+    n, ir = divide("""
+        define float @f(float %a, float %b, float %d) {
+          %p = fmul float %a, %b
+          %x = fdiv float %p, %d
+          %y = fdiv float %b, %d
+          %s = fadd float %x, %p
+          %r = fsub float %s, %y
+          ret float %r
+        }""")
+    @test occurrences("= fmul float %a, %b", ir) == 1
+
     # fast divisions have a cheaper lowering
     n, ir = divide(replace(shared, "fdiv float" => "fdiv afn float"))
     @test n == 0
@@ -111,9 +139,10 @@ end
     # one reciprocal for each divisor, and one check for all of them
     @test occurrences(r"call float @llvm.nvvm.rcp.approx.ftz.f", ir) == 2
     @test occurrences(r"br i1", ir) == 1
-    # the other block repeats the divisions
+    # the other block repeats the divisions, and the sum that quotients are fused into
     @test occurrences(r"= fdiv ", ir) == 3
-    @test occurrences(r"= phi float", ir) == 2
+    @test occurrences(r"= fadd ", ir) == 2
+    @test occurrences(r"= phi float", ir) == 1
 
     # the same for divisions that were lowered already
     n, ir = skip("""
@@ -157,6 +186,73 @@ end
     # but memory is not accessed with a quotient that may be wrong
     n, ir = skip(chain("%i = fptosi float %x to i64\n%q = getelementptr float, float* %p, i64 %i\n%u = load float, float* %q"))
     @test n == 0
+
+    # one check for divisions in several blocks, wherever they are left
+    branches(between) = """
+        define float @f(float* %p, float %a, float %b, float %d) {
+        entry:
+          %x = fdiv float %a, %d
+          $between
+          %c = fcmp ogt float %x, 1.0
+          br i1 %c, label %left, label %right
+        left:
+          %y = fdiv float %b, %x
+          br label %merge
+        right:
+          %z = fadd float %x, 1.0
+          br label %merge
+        merge:
+          %r = phi float [ %y, %left ], [ %z, %right ]
+          ret float %r
+        }"""
+    n, ir = skip(branches(""))
+    @test n == 2
+    @test occurrences(r"= fdiv ", ir) == 2
+    # the branch and its copy, and a check on each of the two ways out
+    @test occurrences(r"br i1 ", ir) == 4
+    @test occurrences(r"= fadd ", ir) == 1
+    # but nothing is stored twice
+    n, ir = skip(branches("store float %a, float* %p"))
+    @test n == 0
+
+    # a quotient that is fused into a sum stays in its block
+    n, ir = skip("""
+        define void @f(float* %p, float* %q, float %a, float %b, float %d) {
+          %x = fdiv float %a, %d
+          %y = fdiv float %b, %d
+          %u = load volatile float, float* %p
+          %s = fadd float %y, %u
+          store float %x, float* %q
+          store float %s, float* %p
+          ret void
+        }""")
+    @test n == 0
+    n, ir = skip("""
+        define void @f(float* %p, float* %q, float %a, float %b, float %d) {
+          %x = fdiv float %a, %d
+          %y = fdiv float %b, %d
+          %s = fadd float %y, %b
+          store float %x, float* %q
+          store float %s, float* %p
+          ret void
+        }""")
+    @test n == 2
+    @test occurrences(r"= fadd ", ir) == 2
+
+    # with `rcp(b)` in place of `1 / b`, the back-end would fuse the product
+    reciprocal_and_product(sum) = """
+        define float @f(float %a, float %b, float %d) {
+          %x = fdiv float 1.0, %b
+          %y = fdiv float %a, %d
+          %p = fmul float %a, %b
+          %s = $sum
+          %r = fmul float %s, %y
+          ret float %r
+        }"""
+    @test first(skip(reciprocal_and_product("fadd float %x, %p"))) == 0
+    @test first(skip(reciprocal_and_product("fadd float %p, %x"))) == 2
+    # dividing by a constant takes one product already
+    @test first(skip("define float @f(float %a) {\n %x = fdiv float %a, 3.0\n %y = fdiv float %x, 5.0\n ret float %y\n}")) == 0
 
     # a single division, or one that flushes subnormals, is left alone
     single = "define float @f(float %a, float %d) {\n %x = fdiv float %a, %d\n ret float %x\n}"

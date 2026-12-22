@@ -134,7 +134,7 @@ end
 # Group divisions by divisor, so that the first one of a group dominates the others.
 function group_divisions(f::LLVM.Function, domtree::LLVM.DomTree, divisions)
     groups = Dict{LLVM.Value,Vector{Vector{LLVM.FDivInst}}}()
-    for bb in reverse_postorder(f), inst in bb.instructions
+    for bb in blocks_in_reverse_postorder(f), inst in bb.instructions
         inst in divisions || continue
         candidates = get!(Vector{Vector{LLVM.FDivInst}}, groups, inst.operands[2])
         i = findfirst(g -> LLVM.dominates(domtree, LLVM.parent(first(g)), bb), candidates)
@@ -222,6 +222,7 @@ function emit_run!(builder::IRBuilder, run, reciprocals, checks, bounds)
     end
     exact = foldl((x, y) -> and!(builder, x, y), conditions)
 
+    repeat_fused_products!(first(run))
     head = LLVM.parent(first(run))
     slow = LLVM.split_block_and_insert_if_then!(not!(builder, exact), first(run); weights=(1, 2000))
     position!(builder, LLVM.before(first(run)))
