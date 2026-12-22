@@ -2290,6 +2290,11 @@ end
     @test rounded((a, b, c, d) -> (s = 1f0; for _ in 1:4; s = s * a + b; end; s)) == (3, 0, 1)
     @test rounded((a, b, c, d) -> (s = a * b; for i in 1:3; s += c * (d + i); end; s))[1] == 3
 
+    # a product from the last round of a loop isn't visible, also if LLVM unrolls the loop
+    carried(a, b, c, d) = (p = a * b; for _ in 1:3; p = (p + c) * d; end; p)
+    @test rounded(carried) == (0, 4, 3)
+    @test rounded((a, b, c, d) -> (((a * b + c) * d + c) * d + c) * d) == (3, 1, 0)
+
     # vectors
     vectors(x, y, z) = Base.llvmcall("""
         %p = fmul <2 x float> %0, %1
@@ -2302,11 +2307,9 @@ end
     # LLVM would fuse this product with the flag `contract`, but only sees it after optimization
     hidden(a, b, c, d) = Base.llvmcall("""
         %p = fmul contract float %0, %1
-        %i = bitcast float %p to i32
-        %key = bitcast float %3 to i32
-        %locked = xor i32 %i, %key
-        %opened = xor i32 %locked, %key
-        %q = bitcast i32 %opened to float
+        %same = fmul contract float %0, %1
+        %positive = fcmp ogt float %3, 0.0
+        %q = select i1 %positive, float %p, float %same
         %s = fadd contract float %q, %2
         ret float %s""", Float32, NTuple{4,Float32}, a, b, c, d)
     @test rounded(hidden) == (0, 1, 1)
@@ -2915,7 +2918,7 @@ end
         function kernel(p::Ptr{Float32}, x::Float32, y::Float32, active::Bool, rare::Bool)
             active || return
             if rare
-                Base.Cartesian.@nexprs 50 i -> x = x * y + Float32(i)
+                Base.Cartesian.@nexprs 100 i -> x = x * y + Float32(i)
             end
             unsafe_store!(p, x)
             return
