@@ -15,3 +15,48 @@
         mode in (:rcp_2nr_all, :rcp_2nr_markstein_all) && @test !occursin("fdiv", ir)
     end
 end
+
+@testset "approximate divisions" begin
+    mod = @eval module $(gensym())
+        kernel(out, a, b) = (unsafe_store!(out, ifelse(b == 0, 0f0, a / b)); return)
+    end
+    function division(; kwargs...)
+        asm = sprint(io -> PTX.code_native(io, mod.kernel, Tuple{Ptr{Float32},Float32,Float32};
+                                           cap=v"7.5", ptx=v"8.0", kernel=true, kwargs...))
+        return only(m.match for m in eachmatch(r"\bdiv\.[\w.]+", asm))
+    end
+
+    @testset "$backend" for backend in (:nvptx, :nvvm)
+        @test division(; backend, prec_div=0) == "div.approx.f32"
+        @test division(; backend, prec_div=0, ftz=true) == "div.approx.f32"
+        # also where a pass has already chosen the instruction
+        @test division(; backend, prec_div=0, math_diet=:sfu_diet_keep_pow) == "div.approx.f32"
+        @test division(; backend, prec_div=0, disable="F54div") == "div.full.f32"
+        @test division(; backend, prec_div=1) == "div.full.f32"
+        @test division(; backend, prec_div=2) == "div.rn.f32"
+    end
+
+    # NVIDIA documents the error of `div.approx` for divisors from 2^-126 on, but not that it
+    # scales smaller ones by 2^24, without which `0 / b` would be NaN. So look at the machine code.
+    @testset "scaling of subnormal divisors, $arch" for arch in ("sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_90a", "sm_100", "sm_100a", "sm_120")
+        mktempdir() do dir
+            path = joinpath(dir, "kernel.ptx")
+            write(path, """
+                .version 8.7
+                .target $arch
+                .address_size 64
+                .visible .entry kernel(.param .u64 out, .param .f32 a, .param .f32 b) {
+                  .reg .u64 %out; .reg .f32 %a, %b, %q;
+                  ld.param.u64 %out, [out]; ld.param.f32 %a, [a]; ld.param.f32 %b, [b];
+                  div.approx.f32 %q, %a, %b;
+                  st.global.f32 [%out], %q;
+                  ret;
+                }""")
+            run(`$(CUDA_Compiler_jll.ptxas()) --gpu-name $arch $path -o $path.cubin`)
+            machine_code = read(`$(CUDA_Compiler_jll.nvdisasm()) -c $path.cubin`, String)
+            # one comparison with 2^-126, and one product with 2^24 for each operand
+            @test count("1.17549435", machine_code) == 1
+            @test count("16777216", machine_code) == 2
+        end
+    end
+end

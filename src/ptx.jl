@@ -73,7 +73,9 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     fastmath::Bool = Base.JLOptions().fast_math == 1
     # Decoupled FP32 controls (independent of monolithic fastmath):
     #   ftz:       flush f32 denormals to zero (0.5-ULP IEEE on all normal floats)
-    #   prec_div:  2 = IEEE div.rn.f32, 1 = div.full.f32 (NO .ftz, <=2 ULP), 0 = div.approx
+    #   prec_div:  2 = IEEE div.rn.f32, 1 = div.full.f32 (NO .ftz, <=2 ULP),
+    #              0 = div.approx.f32 (NO .ftz, the same but 0 for divisors above 2^126);
+    #              `fastmath` has divisions of its own
     #   prec_sqrt: true = IEEE sqrt.rn(.ftz).f32, false = sqrt.approx
     ftz::Bool = fastmath
     prec_div::Int = fastmath ? 0 : 2
@@ -630,16 +632,19 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
         lower_grid_constant_pointers!(mod, entry)
     end
 
-    # Stage 4: transcendental diet + shared-divisor recip + div.full (no-ftz) + dual-scalar SLP
+    # Stage 4: transcendental diet + shared-divisor recip + approximate divisions + dual-scalar SLP
     if target.math_diet !== :none
         apply_transcendental_diet_post_opt!(mod, target.math_diet; ftz=target.ftz)
     end
     if target.shared_recip !== :none
         shared_divisor_recip!(mod, target.shared_recip)
     end
-    if !target.fastmath && target.prec_div == 1 && target.backend !== :nvvm
-        # Always lower remaining non-afn f32 fdiv to `div.full.f32` (NO `.ftz`!)
-        lower_fdiv_full!(mod, false)
+    if !target.fastmath
+        if target.prec_div == 0 && is_enabled(target, "F54div")
+            lower_fdiv!(mod, "llvm.nvvm.div.approx.f")
+        elseif target.prec_div < 2 && target.backend !== :nvvm      # (libNVVM has an option for it)
+            lower_fdiv!(mod, "llvm.nvvm.div.full")
+        end
     end
     if target.dual_scalar_slp
         DualScalarSLP.merge_twin_predicate_diamonds!(entry)
@@ -817,9 +822,21 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
     return (n_groups=n_groups, n_fdivs_rewritten=n_rewritten)
 end
 
-function lower_fdiv_full!(mod::LLVM.Module, default_ftz::Bool=false)
+# Lower the f32 divisions that are left to an approximate instruction, also where an earlier pass
+# has chosen `div.full`. Always one without `.ftz`: it scales subnormal divisors by 2^24, while
+# `0 / x` with a flushed `x` is NaN behind a check of `x == 0` that doesn't flush.
+#
+# Of a divisor above 2^126, whose reciprocal is subnormal, `div.approx` makes 0, and `div.full`
+# scales that, too. For all others, they give the same bits.
+function lower_fdiv!(mod::LLVM.Module, intrinsic::String)
     f32 = LLVM.FloatType()
     is_f32(T) = T == f32 || (T isa LLVM.VectorType && T.element_type == f32)
+    binary = LLVM.FunctionType(f32, [f32, f32])
+    intr = _declare_pure_intrinsic!(mod, intrinsic, binary)
+    if intrinsic != "llvm.nvvm.div.full" && haskey(mod.functions, "llvm.nvvm.div.full")
+        replace_uses!(mod.functions["llvm.nvvm.div.full"], intr)
+    end
+
     divisions = LLVM.FDivInst[]
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
         inst isa LLVM.FDivInst || continue
@@ -829,11 +846,6 @@ function lower_fdiv_full!(mod::LLVM.Module, default_ftz::Bool=false)
     end
     isempty(divisions) && return false
 
-    binary = LLVM.FunctionType(f32, [f32, f32])
-    # ALWAYS emit `llvm.nvvm.div.full` (WITHOUT `.ftz`!): pairing non-FTZ `setp.eq.f32`
-    # with `div.full.ftz.f32` produces `0/0 = NaN` on subnormals (`safe_divide(1f-42, 1f-42)`).
-    # `div.full.f32` scales subnormals by 2^24 with 0 extra regs, 0 FCHK, 0 BRA, and 0 NaN.
-    intr = _declare_pure_intrinsic!(mod, "llvm.nvvm.div.full", binary)
     @dispose builder=IRBuilder() begin
         for inst in divisions
             lhs, rhs = inst.operands
