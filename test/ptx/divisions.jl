@@ -265,8 +265,19 @@ end
         kernel(a, b, d) = a / d + b / d
     end
     reciprocals(; kwargs...) = occurrences("rcp.approx.ftz", sprint(io -> PTX.code_native(io, division.kernel, NTuple{3,Float32}; kwargs...)))
-    @test reciprocals(prec_div=1) == 1
+    @test reciprocals(prec_div=1) == 0
+    @test reciprocals(prec_div=1, disable="") == 1
     @test reciprocals(prec_div=1, disable="F54div") == 0
     @test reciprocals(prec_div=1, disable="F54") == 0
+    @test reciprocals(prec_div=2) == 0
     @test reciprocals(prec_div=2, disable="F37") == 0
+
+    # exact divisions of which the operands are known to be in range
+    in_range = @eval module $(gensym())
+        kernel(a, b) = (Float32(a) + 1f0) / (Float32(b) + 1f0)
+    end
+    approximations(; kwargs...) = occurrences("rcp.approx.ftz", sprint(io -> PTX.code_native(io, in_range.kernel, NTuple{2,UInt8}; prec_div=2, kwargs...)))
+    @test approximations() == 1
+    @test approximations(disable="F54range") == 0
+    @test approximations(disable="F54") == 0
 end
