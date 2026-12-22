@@ -216,12 +216,12 @@ end
         @check_not "fmul half"
         @check "fmul <2 x half>"
         @check_not "fmul half"
-        PTX.code_llvm(mod.kernel, tt; backend)
+        PTX.code_llvm(mod.kernel, tt; backend, fuse_products=false)
     end
     # sm_52 has no `half` arithmetic, and libNVVM doesn't support it
     backend === :nvptx && @test @filecheck begin
         @check_not "fmul <2 x half>"
-        PTX.code_llvm(mod.kernel, tt; backend, cap=v"5.2")
+        PTX.code_llvm(mod.kernel, tt; backend, fuse_products=false, cap=v"5.2")
     end
 
     # the CPU is the newest that the in-process LLVM knows, without architecture-specific
@@ -2240,6 +2240,88 @@ end
     PTX.code_native(devnull, mod.kernel, Tuple{Float32,Ptr{Float32}}; backend)
 end
 
+@testset "products fused as in the source" begin
+    code(f, types; kwargs...) = sprint(io -> PTX.code_native(io, f, types; dump_module=true, kwargs...))
+    # how many sums are fused, products rounded and sums rounded, and nothing is left to `ptxas`
+    function rounded(f, types=NTuple{4,Float32}; kwargs...)
+        ptx = code(f, types; backend, kwargs...)
+        @test !occursin(r"\b(add|sub|mul)\.f\d", ptx)
+        number(op) = length(collect(eachmatch(Regex("\\b$op\\.rn\\.f\\d"), ptx)))
+        return (number("fma"), number("mul"), number("(add|sub)"))
+    end
+
+    @test rounded((a, b, c, d) -> a * b + c) == (1, 0, 0)
+    @test rounded((a, b, c, d) -> c - a * b) == (1, 0, 0)
+    @test rounded((a, b, c, d) -> -(a * b) - c) == (1, 0, 0)
+    @test rounded((a, b, c, d) -> a * b * c + d) == (1, 1, 0)
+    @test rounded((a, b, c) -> a * b + c, NTuple{3,Float64}) == (1, 0, 0)
+    # what else uses the product doesn't matter
+    @test rounded((a, b, c, d) -> (p = a * b; (p + c) * (p - d))) == (2, 1, 0)
+    @test rounded((a, b, c, d) -> (p = a * b; (p + c) * p)) == (1, 2, 0)
+    # two products, unless it is a `muladd`
+    @test rounded((a, b, c, d) -> a * b + c * d) == (0, 2, 1)
+    @test rounded((a, b, c, d) -> a * b - c * d) == (0, 2, 1)
+    @test rounded((a, b, c, d) -> muladd(a, b, c * d)) == (1, 1, 0)
+    @test rounded((a, b, c, d) -> muladd(a, b, -c * d)) == (1, 1, 0)
+    # a product whose rounding error is computed stays rounded in all its sums, on every back-end
+    twice(x, y, l, d) = (p = x * y; e = fma(x, y, -p) + l; h = p + e; (h, (p - h) + e))
+    for backend in (:nvptx, :nvvm, :llvmgpu), f in (
+            (x, y, l, d) -> foldl(*, twice(x, y, l, d)),
+            (x, y, l, d) -> (e = fma(y, -x, x * y) - l; h = x * y - e; h * ((x * y - h) - e)))
+        ptx = code(f, NTuple{4,Float32}; backend)
+        @test length(collect(eachmatch(r"\bfma\.rn", ptx))) == 1
+        @test length(collect(eachmatch(r"\b(add|sub)\.rn", ptx))) == 4
+        @test !occursin(r"\b(add|sub|mul)\.f\d", ptx)
+    end
+    # also if a factor is a fused sum itself
+    @test rounded((x, y, l, d) -> foldl(*, twice(x * l + d, y, l, d))) == (2, 2, 4)
+    # not the error, but twice the product
+    @test rounded((x, y, l, d) -> (p = x * y; fma(x, y, p) * (p + l))) == (2, 2, 0)
+    function twice_precision(x, l, y, d)
+        product = Base.TwicePrecision(x, l) * y
+        return product.hi * product.lo
+    end
+    @test rounded(twice_precision)[1] == 1
+
+    # operations that back-ends make themselves
+    @test rounded((a, b, c, d) -> 2 * (a * b))[1] == 0
+    @test rounded((a, b, c, d) -> round(a * b))[1] == 0
+    # the rounds of a loop, although `1 * a` and `0 + c * d` are no operations
+    @test rounded((a, b, c, d) -> (s = 1f0; for _ in 1:4; s = s * a + b; end; s)) == (3, 0, 1)
+    @test rounded((a, b, c, d) -> (s = a * b; for i in 1:3; s += c * (d + i); end; s))[1] == 3
+
+    # vectors
+    vectors(x, y, z) = Base.llvmcall("""
+        %p = fmul <2 x float> %0, %1
+        %s = fadd <2 x float> %p, %2
+        ret <2 x float> %s""", NTuple{2,VecElement{Float32}},
+        Tuple{NTuple{2,VecElement{Float32}},NTuple{2,VecElement{Float32}},NTuple{2,VecElement{Float32}}}, x, y, z)
+    pair = NTuple{2,VecElement{Float32}}
+    @test rounded(vectors, Tuple{pair,pair,pair}) in ((2, 0, 0), (1, 0, 0))     # (one for both on newer chips)
+
+    # LLVM would fuse this product with the flag `contract`, but only sees it after optimization
+    hidden(a, b, c, d) = Base.llvmcall("""
+        %p = fmul contract float %0, %1
+        %i = bitcast float %p to i32
+        %key = bitcast float %3 to i32
+        %locked = xor i32 %i, %key
+        %opened = xor i32 %locked, %key
+        %q = bitcast i32 %opened to float
+        %s = fadd contract float %q, %2
+        ret float %s""", Float32, NTuple{4,Float32}, a, b, c, d)
+    @test rounded(hidden) == (0, 1, 1)
+
+    # explicit rounding stays
+    @test rounded((a, b, c, d) -> ccall("llvm.nvvm.mul.rn.f", llvmcall, Float32, (Float32, Float32), a, b) + c) == (0, 1, 1)
+
+    # as a part of the target, without it the back-end decides
+    f = (a, b, c, d) -> (p = a * b; (p + c) * p)
+    @test occursin("mul.f32", code(f, NTuple{4,Float32}; backend, fuse_products=false))
+    jobs = map(on -> first(PTX.create_job(f, NTuple{4,Float32}; backend, fuse_products=on)), (true, false))
+    @test hash(jobs[1].config.target) != hash(jobs[2].config.target)
+    @test withenv(() -> PTXCompilerTarget(cap=v"7.0").fuse_products, "AEOLUS_INFRA_DISABLE" => "F56, F95") == false
+end
+
 @testset "FMA contraction" begin
     function contract(x)
         for _ in 1:8
@@ -2248,7 +2330,7 @@ end
         return x
     end
 
-    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend))
+    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend, fuse_products=false))
     @test occursin("mul.f32", ptx)
     @test occursin("sub.f32", ptx)
     @test !occursin("mul.rn.f32", ptx)
@@ -2263,18 +2345,18 @@ end
         return x
     end
 
-    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend, fma_contraction=false))
+    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend, fuse_products=false, fma_contraction=false))
     @test occursin("mul.rn.f32", ptx)
     @test occursin("sub.rn.f32", ptx)
     @test !occursin("fma", ptx)
 
     # explicitly contractable operations are still fused
     explicit(x) = muladd(2.001f0, x, -x)
-    ptx = sprint(io->PTX.code_native(io, explicit, Tuple{Float32}; backend, fma_contraction=false))
+    ptx = sprint(io->PTX.code_native(io, explicit, Tuple{Float32}; backend, fuse_products=false, fma_contraction=false))
     @test occursin("fma.rn.f32", ptx)
 
-    job, _ = PTX.create_job(contract, Tuple{Float32}; backend, fma_contraction=false)
-    fused, _ = PTX.create_job(contract, Tuple{Float32}; backend)
+    job, _ = PTX.create_job(contract, Tuple{Float32}; backend, fuse_products=false, fma_contraction=false)
+    fused, _ = PTX.create_job(contract, Tuple{Float32}; backend, fuse_products=false)
     @test hash(job.config.target) != hash(fused.config.target)
     @test GPUCompiler.cache_owner(job) != GPUCompiler.cache_owner(fused)
 end
@@ -2754,7 +2836,7 @@ end
             LLVM.verify(ml32); dispose(ml32)
         end
 
-        # 5. libLLVMGPU falls back cleanly to :nvptx when fma_contraction=false
+        # 5. libLLVMGPU rounds explicitly, or :nvptx does if the library was loaded for other jobs
         mod_fma = @eval module $(gensym())
             kernel(out::Ptr{Float32}, a::Float32, b::Float32, c::Float32) =
                 (unsafe_store!(out, a * b + c); return)
@@ -2762,7 +2844,7 @@ end
         ptx_nofma = sprint(io -> PTX.code_native(io, mod_fma.kernel,
                                                  Tuple{Ptr{Float32},Float32,Float32,Float32};
                                                  backend=:llvmgpu, cap=v"9.0", ptx=v"8.0",
-                                                 fma_contraction=false, kernel=true))
+                                                 fuse_products=false, fma_contraction=false, kernel=true))
         @test occursin("mul.rn.f32", ptx_nofma)
         @test occursin("add.rn.f32", ptx_nofma)
         @test !occursin("fma.rn.f32", ptx_nofma)

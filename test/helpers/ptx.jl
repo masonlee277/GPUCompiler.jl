@@ -92,7 +92,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     blocks_per_sm=nothing, maxregs=nothing,
                     clustersize=nothing,
                     fastmath=false, ftz=fastmath, prec_div=(fastmath ? 0 : 2),
-                    prec_sqrt=!fastmath, fma_contraction=true, lsr=true,
+                    prec_sqrt=!fastmath, fma_contraction=true, fuse_products=true, lsr=true,
                     shared_recip=:none, system_atomics=true,
                     inline_helpers=false, target_aware_tm=true, llvmgpu_mid_o3=true,
                     math_diet=:none, cold_outline=:none,
@@ -108,7 +108,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                                  minthreads, maxthreads, blocks_per_sm, maxregs,
                                  clustersize,
                                  fastmath, ftz, prec_div, prec_sqrt,
-                                 fma_contraction, lsr, shared_recip, system_atomics,
+                                 fma_contraction, fuse_products, lsr, shared_recip, system_atomics,
                                  inline_helpers, target_aware_tm, llvmgpu_mid_o3,
                                  math_diet, cold_outline, dual_scalar_slp, sparse_warp,
                                  # `debuginfo` is the reflection keyword (`code_llvm`)
