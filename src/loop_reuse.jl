@@ -545,7 +545,8 @@ function ReuseLoopValuesPass(@nospecialize(job::CompilerJob), entry::String)
 end
 
 function reuse_loop_values!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry)
-    entry isa String && job.config.kernel && reuses_loop_values(job.config.target) || return
+    entry isa String && job.config.kernel && reuses_loop_values(job.config.target) &&
+        !launches_itself(mod, entry) || return
     @dispose pb=PassBuilder() begin
         pass = ReuseLoopValuesPass(job, entry)
         register!(pb, pass)

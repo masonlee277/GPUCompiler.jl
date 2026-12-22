@@ -283,7 +283,8 @@ function DemoteIntegersPass(@nospecialize(job::CompilerJob), entry::String)
 end
 
 function demote_integers!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry)
-    entry isa String && job.config.kernel && demotes_integers(job.config.target) || return
+    entry isa String && job.config.kernel && demotes_integers(job.config.target) &&
+        !launches_itself(mod, entry) || return
     @dispose pb=PassBuilder() begin
         pass = DemoteIntegersPass(job, entry)
         register!(pb, pass)

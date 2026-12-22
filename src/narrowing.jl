@@ -515,6 +515,9 @@ end
 
 ## pass
 
+# What the caller of a kernel says about its arguments doesn't hold if the kernel launches itself.
+launches_itself(mod::LLVM.Module, entry::String) = !isempty(mod.functions[entry].uses)
+
 function narrow_argument_offsets!(@nospecialize(job::CompilerJob), f::LLVM.Function,
                                   am::LLVM.FunctionAnalysisManager)
     addressing = offset_addressing(job.config.target)
@@ -562,7 +565,7 @@ end
 # run after the optimizer, which would put the constants back into the indices
 function narrow_argument_offsets!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry)
     entry isa String && job.config.kernel && kernel_argument_reach(job) !== nothing &&
-        offset_addressing(job.config.target) !== nothing || return
+        offset_addressing(job.config.target) !== nothing && !launches_itself(mod, entry) || return
     @dispose pb=PassBuilder() begin
         pass = NarrowArgumentOffsetsPass(job, entry)
         register!(pb, pass)
