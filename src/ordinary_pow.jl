@@ -6,9 +6,8 @@
 # the result is a normal number too. Then a shorter sequence is enough. Other operands are left to
 # `__nv_powf`, in a block of its own.
 #
-# There are two such sequences. Both take `x` as `2^e * m` with `m` between `sqrt(1/2)` and `sqrt(2)`,
-# compute `log2(m)` from `s = 2 * (m - 1) / (m + 1)`, round `t = y * log2(x)` to an integer `i` by
-# adding and subtracting `1.5 * 2^23`, evaluate a polynomial for `2^(t - i)`, and add `i`, which the
+# It takes `x` as `2^e * m` with `m` between `sqrt(1/2)` and `sqrt(2)`, computes `log2(m)` from `s = 2 * (m - 1) / (m + 1)`, rounds `t = y * log2(x)` to an integer `i` by
+# adding and subtracting `1.5 * 2^23`, evaluates a polynomial for `2^(t - i)`, and adds `i`, which the
 # lowest bits of the shifted number contain, to the exponent.
 
 ir_float(x::Real) = "0x" * string(reinterpret(UInt64, Float64(Float32(x))); base=16, pad=16)
@@ -60,38 +59,6 @@ const SAME_BITS = """
       %other = fcmp uge float %q_size, 5.0e-1
 """
 
-# At most 2.8 units in the last place from the exact result for `abs(y) <= 8`. The logarithm is
-# scaled by 2^23, which saves scaling `e`. Fused operations multiply it with `y` and subtract `i` at
-# once, so that the product is not rounded.
-const SHORTEST = """
-      ; log2(x) * 2^23 = h + l
-      %g = $(fma_ir("%m", "5.0e-1", "5.0e-1"))
-      %r = call float @llvm.nvvm.rcp.approx.ftz.f(float %g)
-      %s = fmul float %f, %r
-      %s_neg = fneg float %s
-      %s_err = $(fma_ir("%s_neg", "%g", "%f"))
-      %s_lo = fmul float %r, %s_err
-      %ss = fmul float %s, %s
-      %p0 = $(fma_ir("%ss", ir_float(reinterpret(Float32, 0x3b5a7fc1) * 2f0^23), ir_float(reinterpret(Float32, 0x3c93b0c4) * 2f0^23)))
-      %p1 = $(fma_ir("%p0", "%ss", ir_float(reinterpret(Float32, 0x3df63853) * 2f0^23)))
-      %p = $(fma_ir("%p1", "%ss", ir_float(reinterpret(Float32, 0x32a55e34) * 2f0^23)))
-      %h = $(fma_ir("%s", ir_float(reinterpret(Float32, 0x3fb8aa3b) * 2f0^23), "%e_shifted"))
-      %l0 = fsub float %e_shifted, %h
-      %l1 = $(fma_ir("%s", ir_float(reinterpret(Float32, 0x3fb8aa3b) * 2f0^23), "%l0"))
-      %l2 = $(fma_ir("%s_lo", ir_float(reinterpret(Float32, 0x3fb8aa3b) * 2f0^23), "%l1"))
-      %l = $(fma_ir("%p", "%s", "%l2"))
-      %y_scaled = fmul float %y, $(ir_float(2f0^-23))
-      %shifted = $(fma_ir("%h", "%y_scaled", ir_float(1.5f0 * 2f0^23)))
-      %i = fsub float %shifted, $(ir_float(1.5f0 * 2f0^23))
-      %i_neg = fneg float %i
-      %q_hi = $(fma_ir("%h", "%y_scaled", "%i_neg"))
-      %q = $(fma_ir("%l", "%y_scaled", "%q_hi"))
-      %i_size = call float @llvm.fabs.f32(float %i)
-      %too_large = fcmp ugt float %i_size, 1.25e2
-      %y_size = call float @llvm.fabs.f32(float %y)
-      %other = fcmp ugt float %y_size, 8.0
-"""
-
 ordinary_powf_ir(sequence) = """
     declare float @special_powf(float, float)
     declare float @llvm.nvvm.rcp.approx.ftz.f(float) #1
@@ -140,16 +107,16 @@ $sequence
     """
 
 """
-    split_ordinary_powers!(mod::LLVM.Module; same_bits=true)
+    split_ordinary_powers!(mod::LLVM.Module)
 
 Make calls of `__nv_powf` take a short sequence for ordinary operands. Return their number.
 """
-function split_ordinary_powers!(mod::LLVM.Module; same_bits::Bool=true)
+function split_ordinary_powers!(mod::LLVM.Module)
     haskey(mod.functions, "__nv_powf") || return 0
     powf = mod.functions["__nv_powf"]
     calls = [call for call in powf.users if call isa LLVM.CallInst && call.called_operand == powf]
     isempty(calls) && return 0
-    snippet = parse(LLVM.Module, ordinary_powf_ir(same_bits ? SAME_BITS : SHORTEST))
+    snippet = parse(LLVM.Module, ordinary_powf_ir(SAME_BITS))
     snippet.triple, snippet.datalayout = mod.triple, mod.datalayout
     link!(mod, snippet)
     # the library is internal to the module already, so the linker would not find `__nv_powf`
@@ -167,10 +134,6 @@ end
 function split_ordinary_powers!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLVM.Module)
     target = job.config.target
     target.fastmath && return
-    if target.prec_div < 2 && is_enabled(target, "F28")
-        split_ordinary_powers!(mod; same_bits=false)
-    elseif is_enabled(target, "F72")
-        split_ordinary_powers!(mod)
-    end
+    is_enabled(target, "F72") && split_ordinary_powers!(mod)
     return
 end
