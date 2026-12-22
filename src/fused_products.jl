@@ -2,7 +2,8 @@
 #
 # `x * y + z` can be rounded twice or, as a fused multiply-add, once. An assembler like `ptxas`
 # decides that by all the code around the sum, so the same formula can give other bits in another
-# kernel, or next to a load that was moved. With the functions here, only the source decides.
+# kernel, or next to a load that was moved. With the functions here, the code that Julia emits
+# decides, and neither LLVM nor the assembler can change it.
 
 """
     fuse_products!(mod::LLVM.Module)
@@ -18,10 +19,15 @@ of sign, no matter what else uses the product. Not fused are
 This has to run before the optimizer changes operands. Afterwards, [`forbid_contraction!`](@ref)
 and a back-end that rounds explicitly keep everything else from being fused:
 
-- a product that LLVM only sees after optimization, like one from a branch, from a function that
-  isn't inlined, or from memory, which Julia uses for long tuples;
+- a product that LLVM only sees after optimization, like one from a branch, from the last round of
+  a loop, from a function that isn't inlined, or from memory, which Julia uses for long tuples;
 - functions of libraries that are linked later. Their authors have chosen which products are
   rounded: `__nv_powf` loses up to 29 ULP if a product that it uses twice is fused.
+
+Julia itself can make a product visible, if it knows at compile time which way a branch goes or how
+many rounds a loop has: `(known ? a * b : d) + c` is fused for a constant `known` and rounded for
+one that is only known at run time. The same holds for a `Val` or a static size, and for a loop that
+is unrolled in the source.
 
 Code that needs a rounded product can ask for it with an intrinsic like `llvm.nvvm.mul.rn.f`.
 `@fastmath` lets LLVM change formulas, so there the result still depends on the optimizer.

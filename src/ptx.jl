@@ -84,8 +84,8 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # fused, as on the CPU, so results can match the CPU's bit for bit.
     fma_contraction::Bool = true
 
-    # does the source alone decide which products are fused (see `fuse_products!`)? if so, the
-    # back-end rounds all other operations explicitly, whatever `fma_contraction` is.
+    # are products fused before any optimization (see `fuse_products!`)? if so, the back-end
+    # rounds all other operations explicitly, whatever `fma_contraction` is.
     fuse_products::Bool = !("F95" in strip.(split(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')))
 
     # Per-module LoopStrengthReduce toggle (lsr=false avoids counter-productive unrolling
