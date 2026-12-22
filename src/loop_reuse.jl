@@ -25,6 +25,10 @@ struct LoopReuse
     forms::LinearForms
     # the alias class of a pointer, or `nothing`
     alias_class::Any
+    # whether the back-end fuses all products, or only the ones that are marked with `contract`
+    contracts::Bool
+    # loads of what the same iteration has already, but that have to stay
+    repeated::Set{Value}
     accesses::Vector{MemoryAccess}
     access_of::Dict{LLVM.Instruction,MemoryAccess}
     numbers::Dict{Any,Int}
@@ -33,11 +37,12 @@ struct LoopReuse
     next::Dict{Value,Union{Int,Nothing}}
 end
 
-function LoopReuse(f::LLVM.Function, loop, domtree::DomTree, alias_class)
+function LoopReuse(f::LLVM.Function, loop, domtree::DomTree, alias_class, contracts::Bool,
+                   repeated=Set{Value}())
     forms = LinearForms(f.parent.datalayout; exact=true)
     accesses = memory_accesses(forms, loop, f)
     accesses === nothing && return nothing
-    return LoopReuse(f, loop, domtree, forms, alias_class, accesses,
+    return LoopReuse(f, loop, domtree, forms, alias_class, contracts, repeated, accesses,
                      Dict(x.inst => x for x in accesses), Dict(), Dict(), Dict(), Dict())
 end
 
@@ -84,7 +89,7 @@ function operation_key(inst::LLVM.Instruction, operands::Vector{Int})
     elseif is_commutative(inst)
         operands = [sort(operands[1:2]); operands[3:end]]
     end
-    flags = LLVM.supports_fast_math(inst) ? inst.fast_math : nothing
+    flags = LLVM.supports_fast_math(inst) ? NamedTuple(inst.fast_math) : nothing
     return (inst.opcode, string(inst.value_type), details, flags, operands)
 end
 
@@ -117,7 +122,7 @@ function current_number(r::LoopReuse, v::Value)
     if in_loop(r, v) && !(v isa LLVM.PHIInst)
         form = exact_form(r, v)
         if form !== nothing
-            key = form_key(int_width(v), numbered_terms(r, form, leaf -> current_number(r, leaf)))
+            key = form_key(int_width(v), numbered_terms(r.forms, form, leaf -> current_number(r, leaf)))
         elseif is_pure(v)
             key = operation_key(v, [current_number(r, operand) for operand in operands_of(v)])
         end
@@ -127,12 +132,12 @@ function current_number(r::LoopReuse, v::Value)
 end
 
 # replace the leaves of a form by the numbers `number(leaf)`, or return `nothing` if one has none
-function numbered_terms(r::LoopReuse, form::LinearForm, number)
+function numbered_terms(forms::LinearForms, form::LinearForm, number)
     terms = Dict{Vector{Int},Int64}()
     for (product, c) in form.terms
         numbers = Int[]
         for leaf in product
-            n = number(r.forms.leaves[leaf])
+            n = number(forms.leaves[leaf])
             n === nothing && return nothing
             push!(numbers, n)
         end
@@ -181,7 +186,7 @@ function next_number(r::LoopReuse, v::Value)
     elseif exact_form(r, v) !== nothing
         form = next_form(r, exact_form(r, v))
         terms = form === nothing ? nothing :
-                numbered_terms(r, form, leaf -> current_number(r, leaf))
+                numbered_terms(r.forms, form, leaf -> current_number(r, leaf))
         terms === nothing ? nothing : get(r.numbers, form_key(int_width(v), terms), nothing)
     elseif is_pure(v)
         operands = [next_number(r, operand) for operand in operands_of(v)]
@@ -259,14 +264,35 @@ function available_value(r::LoopReuse, load::MemoryAccess; shift::Bool)
     return found.inst isa LLVM.StoreInst ? found.inst.operands[1] : found.inst
 end
 
+# Would two instructions do the same if everything that uses `v` used `x` instead?
+function merges_uses(v::Value, x::Value)
+    same(a, b) = a == b || a == v && b == x
+    return any(Iterators.product(users(v), users(x))) do (a, b)
+        a != b && is_pure(a) && is_pure(b) && a.opcode == b.opcode || return false
+        p, q = operands_of(a), operands_of(b)
+        return length(p) == length(q) &&
+               (all(same.(p, q)) || is_commutative(a) && all(same.(p[[2; 1; 3:end]], q)))
+    end
+end
+
+# Could the back-end fuse other products if everything that uses `load` used `value` instead?
+affects_fusing(r::LoopReuse, load::LLVM.LoadInst, value::Value) =
+    is_product(r, without_sign(value)) && (summed(without_sign(value)) || summed(load)) ||
+    merges_uses(load, value)
+
 # Remove loads of what the same iteration has loaded or stored already. LLVM only finds those for
-# which it can tell that the addresses are the same.
+# which it can tell that the addresses are the same. The ones that have to stay are kept in
+# `r.repeated`.
 function remove_repeated_loads!(r::LoopReuse)
     count = 0
     for access in copy(r.accesses)
         access.inst isa LLVM.LoadInst || continue
         value = available_value(r, access; shift=false)
         value === nothing && continue
+        if affects_fusing(r, access.inst, value)
+            push!(r.repeated, access.inst)
+            continue
+        end
         replace_uses!(access.inst, value)
         filter!(!=(access), r.accesses)
         LLVM.erase!(access.inst)
@@ -323,12 +349,13 @@ function first_value!(r::LoopReuse, clones::Dict{Value,Value}, v::Value)
     end
 end
 
-# Can `v` be computed before the loop?
-function is_clonable(r::LoopReuse, v::Value, seen=Set{Value}())
+# Can `v` be computed before the loop, without any of the values in `except`?
+function is_clonable(r::LoopReuse, v::Value, except::Set{Value}, seen=Set{Value}())
     in_loop(r, v) && !header_phi(r, v) && !(v in seen) || return true
     push!(seen, v)
+    v in except && return false
     is_pure(v) || v isa LLVM.LoadInst && runs_first(r, v) || return false
-    return all(operand -> is_clonable(r, operand, seen), operands_of(v))
+    return all(operand -> is_clonable(r, operand, except, seen), operands_of(v))
 end
 
 # What it takes to compute a value again, where a load counts for its address as well
@@ -340,7 +367,7 @@ cost(::Union{LLVM.FDivInst,LLVM.CallInst}) = 4
 # everything that uses a product, and on the other operand of a sum. The bits of such a sum
 # aren't known here, so two sums that look the same can differ. To get the same results as without
 # this pass, only carry over what can't depend on that, and leave the uses of products alone.
-is_product(v) = v isa LLVM.FMulInst
+is_product(r::LoopReuse, v) = v isa LLVM.FMulInst && (r.contracts || v.fast_math.contract)
 is_sum(v) = v isa Union{LLVM.FAddInst,LLVM.FSubInst}
 users(v::Value) = [use.user for use in v.uses]
 without_sign(v::Value) = v isa LLVM.FNegInst ? v.operands[1] : v
@@ -350,27 +377,46 @@ summed(v::Value) = any(user -> is_sum(user) || user isa LLVM.FNegInst && summed(
 function is_ambiguous(r::LoopReuse, v::Value, seen=Set{Value}())
     in_loop(r, v) && !(v isa Union{LLVM.PHIInst,LLVM.LoadInst}) && !(v in seen) || return false
     push!(seen, v)
-    is_sum(v) && any(is_product ∘ without_sign, operands_of(v)) && return true
+    is_sum(v) && any(x -> is_product(r, without_sign(x)), operands_of(v)) && return true
     return any(operand -> is_ambiguous(r, operand, seen), operands_of(v))
 end
+
+can_fuse(r::LoopReuse, v::Value) = is_product(r, without_sign(v)) && summed(without_sign(v))
 
 # Will `v` have the bits in the next iteration that `x` has in this one, and does `x` keep them
 # if it gets another user? (What is loaded has the bits that were stored in any case.)
 is_exact(r::LoopReuse, v::Value, x::Value) =
-    !(is_product(v) && summed(v)) && !(is_product(x) && summed(x)) &&
+    !can_fuse(r, v) && !can_fuse(r, x) &&
     (v isa LLVM.LoadInst || !is_ambiguous(r, v) && !is_ambiguous(r, x))
+
+# what uses a product, each with the changes of sign in between
+uses_of_product(v::Value) = reduce(vcat, map(users(v)) do user
+    user isa LLVM.FNegInst ? [[user; rest] for rest in uses_of_product(user)] : [Value[user]]
+end; init=Vector{Value}[])
+
+# The products in the loop that a sum outside of it uses as well, with the values that the first
+# iteration computes them from. (The back-end may not fuse that one if it is computed for the first
+# iteration, too.)
+function repeated_products(r::LoopReuse)
+    first_values = Dict{Value,Value}(phi => from(phi, r.loop.preheader)
+                                     for phi in r.loop.header.instructions if phi isa LLVM.PHIInst)
+    n = ValueNumbers(r.domtree, r.forms.datalayout; strict=false, replaced=first_values)
+    products = [inst for bb in r.f.blocks for inst in bb.instructions if is_product(r, inst)]
+    outside = Set(value_number(n, x) for x in products if !in_loop(r, x) && summed(x))
+    return Set{Value}(x for x in products if in_loop(r, x) && value_number(n, x) in outside)
+end
 
 # Remove values from `known` until every product keeps either all or none of its users.
 function keep_fused!(r::LoopReuse, known::Set{LLVM.Instruction})
     products = [inst for bb in r.f.blocks if bb in r.loop
-                for inst in bb.instructions if is_product(inst) && summed(inst)]
+                for inst in bb.instructions if is_product(r, inst) && summed(inst)]
     changed = true
     while changed
         changed = false
         for product in products
-            kept = filter(in(known), users(product))
-            0 < length(kept) < length(users(product)) || continue
-            setdiff!(known, kept)
+            uses = uses_of_product(product)
+            0 < count(use -> any(in(known), use), uses) < length(uses) || continue
+            foreach(use -> setdiff!(known, use), uses)
             changed = true
         end
     end
@@ -379,19 +425,27 @@ end
 
 # Choose what to carry in at most `limit` registers. Of the values that are available for the next
 # iteration, these are the ones that something uses which isn't available itself.
-function carried_values(r::LoopReuse, limit::Int; fuses_products::Bool)
+function carried_values(r::LoopReuse, limit::Int)
     order = LLVM.Instruction[]
+    products = repeated_products(r)
+    # what the phis in the header, or the ones that are going to be, get from this iteration
+    phis = Pair{Value,Value}[phi => from(phi, r.loop.latch) for phi in r.loop.header.instructions
+                             if phi isa LLVM.PHIInst]
     for bb in r.f.blocks, inst in bb.instructions
-        bb in r.loop && !header_phi(r, inst) || continue
+        bb in r.loop && !header_phi(r, inst) && !(inst in r.repeated) || continue
         x = next_value(r, inst)
-        x === nothing || x == inst || !in_loop(r, x) || !is_clonable(r, inst) || push!(order, inst)
+        x !== nothing && x != inst && in_loop(r, x) && is_clonable(r, inst, products) &&
+            is_exact(r, inst, x) || continue
+        # (two phis with the same values can turn out to be one)
+        any(((phi, value),) -> value == x && merges_uses(inst, phi), phis) && continue
+        push!(order, inst)
+        push!(phis, inst => x)
     end
-    fuses_products && filter!(v -> is_exact(r, v, next_value(r, v)), order)
     known = Set{LLVM.Instruction}(order)
     registers(values) = sum(v -> words(v.value_type), values; init=0)
     function carried()
         while true
-            fuses_products && keep_fused!(r, known)
+            keep_fused!(r, known)
             values = filter(v -> v in known && any(use -> !(use.user in known), v.uses), order)
             # indices and addresses are cheap, and predicates are scarce
             others = filter(v -> words(v.value_type) == 0, values)
@@ -424,8 +478,8 @@ function carried_values(r::LoopReuse, limit::Int; fuses_products::Bool)
     return values
 end
 
-function reuse_across_iterations!(r::LoopReuse, builder::IRBuilder, limit::Int; fuses_products::Bool)
-    carried = carried_values(r, limit; fuses_products)
+function reuse_across_iterations!(r::LoopReuse, builder::IRBuilder, limit::Int)
+    carried = carried_values(r, limit)
     clones = Dict{Value,Value}()
     phis = map(carried) do v
         start = first_value!(r, clones, v)
@@ -482,7 +536,7 @@ end
 
 words(::LLVMType) = 0
 words(T::LLVM.FloatingPointType) = T isa LLVM.DoubleType ? 2 : 1
-words(T::LLVM.VectorType) = length(T) * words(eltype(T))
+words(T::LLVM.VectorType) = Int(T.length) * words(T.element_type)
 
 
 ## pass
@@ -503,11 +557,11 @@ function reuse_loop_values!(@nospecialize(job::CompilerJob), f::LLVM.Function,
     end
     origins = ArgumentOrigins(f.parent.datalayout, params, Dict{LLVM.Value,Any}())
     function alias_class(ptr)
-        origin = pointer_origin(origins, ptr)
+        origin = ptr isa LLVM.Argument ? aggregate_origin(origins, ptr) : pointer_origin(origins, ptr)
         return origin isa Tuple ? get(classes, origin, nothing) : nothing
     end
 
-    fuses_products = contracts_products(job.config.target)
+    contracts = contracts_products(job.config.target)
     count = 0
     @dispose builder=IRBuilder() begin
         loops = am[LoopInfo]
@@ -515,12 +569,12 @@ function reuse_loop_values!(@nospecialize(job::CompilerJob), f::LLVM.Function,
                            if loop !== nothing && isempty(loop.subloops))
         for loop in innermost
             (loop.latch === nothing || loop.preheader === nothing) && continue
-            r = LoopReuse(f, loop, am[DomTree], alias_class)
+            r = LoopReuse(f, loop, am[DomTree], alias_class, contracts)
             r === nothing && continue
             removed = remove_repeated_loads!(r)
             if removed > 0
                 # what was found so far can refer to the loads that are gone
-                r = LoopReuse(f, loop, am[DomTree], alias_class)
+                r = LoopReuse(f, loop, am[DomTree], alias_class, contracts, r.repeated)
                 count += removed
             end
             for bb in f.blocks
@@ -530,7 +584,7 @@ function reuse_loop_values!(@nospecialize(job::CompilerJob), f::LLVM.Function,
                 end
             end
             room = REUSE_REGISTER_LIMIT - register_pressure(r)
-            room > 0 && (count += reuse_across_iterations!(r, builder, room; fuses_products))
+            room > 0 && (count += reuse_across_iterations!(r, builder, room))
         end
     end
     return count > 0

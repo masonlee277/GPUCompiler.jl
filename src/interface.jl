@@ -768,7 +768,8 @@ kernel_argument_small_integers(@nospecialize(job::CompilerJob)) = nothing
 # Whether loops keep values that their next iteration needs again in registers.
 reuses_loop_values(@nospecialize(target::AbstractCompilerTarget)) = false
 
-# Whether the back-end fuses products with the sums that use them without being asked to.
+# Whether the back-end fuses products with the sums that use them, even if these aren't marked with
+# `contract`.
 contracts_products(@nospecialize(target::AbstractCompilerTarget)) = false
 
 # Whether 32-bit integer arithmetic is cheaper than 64-bit arithmetic.

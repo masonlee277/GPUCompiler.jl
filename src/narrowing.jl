@@ -57,10 +57,20 @@ struct LinearForms
     forms::Dict{Value,LinearForm}
     # 32-bit sums that were extended to 64 bits
     sums::Vector{Pair{Value,LinearForm}}
-    # whether extended integers are leaves, so that forms aren't just known modulo 2^32
+    # whether conversions are leaves, so that forms aren't just known modulo 2^32
     exact::Bool
+    # values to look at instead of others
+    replaced::Dict{Value,Value}
 end
-LinearForms(datalayout; exact=false) = LinearForms(datalayout, Value[], Dict(), Dict(), [], exact)
+LinearForms(datalayout; exact=false, replaced=Dict{Value,Value}()) =
+    LinearForms(datalayout, Value[], Dict(), Dict(), [], exact, replaced)
+
+function replacement(n::LinearForms, v::Value)
+    while haskey(n.replaced, v)
+        v = n.replaced[v]
+    end
+    return v
+end
 
 struct ArgumentAccess
     inst::LLVM.Instruction
@@ -91,6 +101,7 @@ end
 int_width(v::Value) = v.value_type isa LLVM.IntegerType ? Int(v.value_type.width) : 0
 
 function linear_form(n::LinearForms, v::Value)
+    v = replacement(n, v)
     v isa ConstantInt && return LinearForm(convert(Int64, v))
     haskey(n.forms, v) && return n.forms[v]
     form = sum_of_products(n, v)
@@ -114,7 +125,8 @@ function sum_of_products(n::LinearForms, v::Value)
         length(variable_terms(form)) > 1 && push!(n.sums, x => form)
         return form
     elseif v isa LLVM.TruncInst
-        return int_width(v.operands[1]) == 64 ? linear_form(n, v.operands[1]) : nothing
+        int_width(v.operands[1]) == 64 && !n.exact || return nothing
+        return linear_form(n, v.operands[1])
     elseif v isa LLVM.AddInst
         return linear_form(n, v.operands[1]) + linear_form(n, v.operands[2])
     elseif v isa LLVM.SubInst
@@ -187,7 +199,15 @@ function argument_accesses!(n::OffsetNarrower)
             push!(accesses, ArgumentAccess(inst, pointer, offset, reach))
         end
     end
-    return accesses
+
+    # if two accesses go to the same place, but the optimizer couldn't tell, nor should the back-end
+    numbers = ValueNumbers(n.domtree, n.forms.datalayout; strict=true)
+    written = Dict{Any,Set{Int}}()
+    place(access) = (access.pointer, access.offset.terms)
+    for access in accesses
+        push!(get!(Set{Int}, written, place(access)), observed_number(numbers, access.inst))
+    end
+    return filter(access -> length(written[place(access)]) == 1, accesses)
 end
 
 # Can the sum be shown to be non-negative? The sum of the ranges of the leaves is that of the
@@ -212,19 +232,20 @@ end
 
 ## placement
 
-# move out of the loops in which none of the leaves change
-function hoist(n::OffsetNarrower, at::LLVM.Instruction, leaves)
+# move out of the loops in which neither the leaves nor the pointer change
+function hoist(n::OffsetNarrower, at::LLVM.Instruction, leaves, pointer=nothing)
     while true
         loop = n.loops[at.parent]
         loop === nothing && return at
         loop.preheader === nothing && return at
         all(leaf -> is_loop_invariant(loop, n.forms.leaves[leaf]), leaves) || return at
+        pointer === nothing || is_loop_invariant(loop, pointer) || return at
         at = loop.preheader.terminator
     end
 end
 
 # the last instruction that everything the accesses share can be computed before
-function common_position(n::OffsetNarrower, accesses, leaves)
+function common_position(n::OffsetNarrower, accesses, leaves, pointer=nothing)
     bb = first(accesses).inst.parent
     for access in accesses
         while !dominates(n.domtree, bb, access.inst.parent)
@@ -233,7 +254,7 @@ function common_position(n::OffsetNarrower, accesses, leaves)
     end
     here = [access.inst for access in accesses if access.inst.parent == bb]
     at = isempty(here) ? bb.terminator : argmin(inst -> n.positions[inst], here)
-    return hoist(n, at, leaves)
+    return hoist(n, at, leaves, pointer)
 end
 
 
@@ -304,6 +325,15 @@ function emit_products!(n::OffsetNarrower, terms, at::LLVM.Instruction)
     return total
 end
 
+# Reuse a sum where it may wrap, unlike where it was written for.
+function allow_wrapping!(v::Value)
+    v isa Union{LLVM.AddInst,LLVM.SubInst,LLVM.MulInst,LLVM.ShlInst} || return
+    v.nsw = false
+    v.nuw = false
+    foreach(allow_wrapping!, v.operands)
+    return
+end
+
 # Emit the 32-bit value of a sum of products before `at`. The existing sums it is built from
 # may contain constants already, so this returns the constant term it ends up with as well.
 function emit_sum!(n::OffsetNarrower, terms::Dict{Vector{Int},Int64}, at::LLVM.Instruction)
@@ -320,6 +350,7 @@ function emit_sum!(n::OffsetNarrower, terms::Dict{Vector{Int},Int64}, at::LLVM.I
         remainder == 0 || continue
         all(((product, c),) -> (by * c) % Int32 == rest[product], products) || continue
         foreach(product -> delete!(rest, product), keys(products))
+        allow_wrapping!(sum)
         constant += by * constant_term(form)
         push!(parts, leaves => () -> emit_scaled!(n, sum, by))
     end
@@ -413,7 +444,7 @@ function index_arrays!(n::OffsetNarrower, accesses, leaves, index::Value, c::Int
                        unit::Int=0, bias::Int64=Int64(0))
     for pointer in unique(access.pointer for access in accesses)
         own = filter(access -> access.pointer == pointer, accesses)
-        position!(n.builder, LLVM.before(common_position(n, own, leaves)))
+        position!(n.builder, LLVM.before(common_position(n, own, leaves, pointer)))
         base = bias == 0 ? pointer : index_pointer!(n, pointer, 0, Int64Constant(-bias))
         address = index_pointer!(n, base, unit, index)
         for access in own

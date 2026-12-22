@@ -14,11 +14,18 @@
             unsafe_store!(a, 1f0, Int(i) + Int(stride) * Int(j))
             return
         end
-        # multiples of the element size are all that is known about the offset
-        function column(a::Ptr32, b::Ptr32, i::Int, stride::Int, n::Int)
+        # a loop that steps by the same number of bytes in both arrays
+        function column(a::Ptr32, b::Ptr32, i::Int, j::Int, n::Int)
             for k in 0:n-1
-                unsafe_store!(a, unsafe_load(b, i + stride * k), i + stride * k)
+                unsafe_store!(a, unsafe_load(b, i + 100 * j + 10_000 * k), i + 100 * j + 10_000 * k)
             end
+            return
+        end
+        # two ways to write the same index, which LLVM can't tell are the same
+        function twice(a::Ptr32, b::Ptr32, i::Int32)
+            x = unsafe_load(b, Int(i + Int32(1))) * 3f0
+            y = unsafe_load(b, Int(i) + 1) * 3f0
+            unsafe_store!(a, x - (y + 1f0))
             return
         end
     end
@@ -56,7 +63,12 @@
     # a product of 32-bit integers is only known modulo 2^32 elements
     ir = code(mod.narrow, Tuple{mod.Ptr32, Int32, Int32, Int32}; bits=33)
     @test count(r"mul i32", ir) == 1
-    @test !occursin("i64 -", ir) || occursin("i64 -4", ir)
+    @test occursin(r"getelementptr i8, i8 addrspace\(1\)\* %\S+, i64 -4\b", ir)
+
+    # the back-end would only load once if it could tell that these are the same, and then not fuse
+    # the product with the sum anymore
+    @test code(mod.twice, Tuple{mod.Ptr32, mod.Ptr32, Int32}; bits=31) ==
+          code(mod.twice, Tuple{mod.Ptr32, mod.Ptr32, Int32}; bits=31, disable="F56")
 
     # in a loop, Turing steps the offset that both arrays share
     ir = code(mod.column, pointers; bits=31, cap=v"7.5")

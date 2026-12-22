@@ -19,6 +19,11 @@
             unsafe_store!(a, n * m > 7 ? 1f0 : 2f0)
             return
         end
+        # the same conversion from 64 and from 32 bits
+        function converted!(a::Ptr32, n::Int, m::Int)
+            unsafe_store!(a, Float32(n) * 3f0 - (Float32(n % Int32) * 3f0 + 1f0))
+            return
+        end
         # minima, maxima and conversions
         function clamped!(a::Ptr32, n::Int, m::Int)
             unsafe_store!(a, Float32(min(n, m) - max(n, 0)))
@@ -34,6 +39,9 @@
     @test wide(code(mod.count!)) == 0
     @test wide(code(mod.clamped!)) == 0
     @test occursin(r"icmp \w+ i64", code(mod.large!))
+
+    # the back-end would only convert once if both were from 32 bits, and fuse other products
+    @test occursin("sitofp i64", code(mod.converted!))
 
     # only if both sizes are known to be small
     @test occursin(r"icmp \w+ i64", code(mod.count!; small_integers=[(3, 0)]))

@@ -69,11 +69,9 @@ function interval(d::IntegerDemoter, v::Value)
     return d.ranges[v] = known
 end
 
-derived_interval(d::IntegerDemoter, ::Value) = INT64_INTERVAL
-
-function derived_interval(d::IntegerDemoter, v::LLVM.Instruction)
+function derived_interval(d::IntegerDemoter, v::Value)
     is_wide_integer(v) || return INT64_INTERVAL
-    if v isa LLVM.ExtractValueInst || v isa LLVM.LoadInst
+    if v isa Union{LLVM.Argument,LLVM.ExtractValueInst,LLVM.LoadInst}
         origin = v isa LLVM.LoadInst ? address_origin(d.origins, v.pointer_operand) :
                                        aggregate_origin(d.origins, v)
         origin in d.small_arguments || return INT64_INTERVAL
@@ -116,8 +114,9 @@ function phi_interval(d::IntegerDemoter, phi::LLVM.PHIInst)
     end
 
     # A counter that steps from its first value to the bound that it is compared with at the only
-    # exit of the loop. If it doesn't get there, it overflows, which the flags on the addition say
-    # can't happen.
+    # exit of the loop. If the loop goes on for as long as the counter is less, or greater, then no
+    # step starts beyond the bound. If it goes on until they are equal, the counter could miss the
+    # bound, but then it overflows, which the flags on the addition say can't happen.
     recurrence = d.scev[phi]
     recurrence isa SCEVAddRecExpr && recurrence.affine || return INT64_INTERVAL
     step = step_recurrence(d.scev, recurrence)
@@ -131,20 +130,21 @@ function phi_interval(d::IntegerDemoter, phi::LLVM.PHIInst)
     exit isa LLVM.BrInst && exit.condition isa LLVM.ICmpInst || return INT64_INTERVAL
     next = only(value for (value, bb) in phi.incoming if bb == loop.latch)
     next isa LLVM.AddInst || return INT64_INTERVAL
-    first_value = interval(d, only(value for (value, bb) in phi.incoming if bb != loop.latch))
+    first_value = mapreduce(value -> interval(d, value), hull,
+                            [value for (value, bb) in phi.incoming if bb != loop.latch])
 
     compared, bound = exit.condition.operands
     (compared == phi || compared == next) && is_loop_invariant(loop, bound) || return INT64_INTERVAL
     last_value = interval(d, bound)
-    LLVM.nsw(next) || (LLVM.nuw(next) && step > 0 && first_value[1] >= 0 && last_value[1] >= 0) ||
-        return INT64_INTERVAL
+    no_overflow = LLVM.nsw(next) ||
+                  LLVM.nuw(next) && step > 0 && first_value[1] >= 0 && last_value[1] >= 0
 
     # does the loop go on for as long as the counter is before the bound?
     stays = exit.successors[1] in loop
     P = LLVM.IntPredicate
     predicate = exit.condition.predicate
     towards = if predicate in (P.EQ, P.NE)
-        (predicate == P.NE) == stays
+        no_overflow && (predicate == P.NE) == stays
     elseif predicate in (P.SLT, P.SLE)
         stays == (step > 0)
     elseif predicate in (P.SGT, P.SGE)
@@ -209,8 +209,9 @@ function narrow!(d::IntegerDemoter, v::Value)
     operands = if v in d.wide || !(v isa LLVM.Instruction)
         nothing
     elseif v isa LLVM.ZExtInst || v isa LLVM.SExtInst
-        v.operands[1].value_type.width == 32 && return d.narrowed[v] = v.operands[1]
-        Value[]
+        width = v.operands[1].value_type.width
+        width == 32 && return d.narrowed[v] = v.operands[1]
+        width < 32 ? Value[] : nothing
     elseif v isa LLVM.SelectInst
         [v.operands[1], narrow!(d, v.operands[2]), narrow!(d, v.operands[3])]
     elseif is_modular(v) || is_minmax(v) && is_narrowable(d, v)
@@ -234,20 +235,18 @@ function narrow!(d::IntegerDemoter, v::Value)
     return d.narrowed[v] = new
 end
 
-function demote!(d::IntegerDemoter, inst::LLVM.Instruction)
+# emit a version of an instruction that uses the lower halves of its operands
+function demoted(d::IntegerDemoter, inst::LLVM.Instruction)
     b = d.builder
     operands = [narrow!(d, v) for v in inst.operands[1:(inst isa LLVM.ICmpInst ? 2 : 1)]]
     position!(b, LLVM.before(inst))
-    new = if inst isa LLVM.ICmpInst
+    return if inst isa LLVM.ICmpInst
         icmp!(b, inst.predicate, operands...)
     elseif inst isa LLVM.TruncInst
         inst.value_type.width == 32 ? only(operands) : trunc!(b, only(operands), inst.value_type)
     else
         sitofp!(b, only(operands), inst.value_type)
     end
-    replace_uses!(inst, new)
-    LLVM.erase!(inst)
-    return
 end
 
 function demote_integers!(@nospecialize(job::CompilerJob), f::LLVM.Function,
@@ -267,9 +266,15 @@ function demote_integers!(@nospecialize(job::CompilerJob), f::LLVM.Function,
         d = IntegerDemoter(f, am[LoopInfo], am[DomTree], am[ScalarEvolution], origins, small,
                            builder, Dict(), Set{Value}(), Dict())
         find_wide_values!(d)
+        insts = observers(f)
         roots = [inst for bb in f.blocks for inst in bb.instructions
                  if is_narrowable(d, inst) && !is_minmax(inst)]
-        foreach(inst -> demote!(d, inst), roots)
+        replaced = Dict{Value,Value}(inst => demoted(d, inst) for inst in roots)
+        if !makes_equal(insts, d.domtree, f.parent.datalayout, replaced)
+            forms = LinearForms(f.parent.datalayout; replaced)
+            foreach(inst -> replace_uses!(inst, replacement(forms, inst)), roots)
+            foreach(LLVM.erase!, roots)
+        end
         return !isempty(roots)
     end
 end

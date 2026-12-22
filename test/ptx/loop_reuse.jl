@@ -5,7 +5,7 @@
         const Ptr32 = LLVMPtr{Float32,1}
         load(p, i) = unsafe_load(p, i, Val(4))
         store!(p, x, i) = unsafe_store!(p, x, i, Val(4))
-        function levels(f::F, n::Int) where {F}
+        @inline function levels(f::F, n::Int) where {F}
             k = 1
             while true
                 @inline f(k)
@@ -25,6 +25,15 @@
         @inline product_flux(c, k) = load(c, k) * load(c, k - 1)
         product_divergence(a::Ptr32, c::Ptr32, n::Int) =
             levels(k -> store!(a, product_flux(c, k + 1) - product_flux(c, k), k), n)
+        # the same with products that are marked as ones to fuse, which every back-end does
+        @inline marked_flux(c, k) = muladd(load(c, k), load(c, k - 1), load(c, k))
+        marked_divergence(a::Ptr32, c::Ptr32, n::Int) =
+            levels(k -> store!(a, marked_flux(c, k + 1) - marked_flux(c, k), k), n)
+        # the first iteration computes a product that a sum before the loop uses as well
+        function repeated_product(a::Ptr32, c::Ptr32, n::Int)
+            store!(a, load(c, 1) * load(c, 2) + 1f0, 0)
+            levels(k -> store!(a, load(c, k) * load(c, k + 1) - 3f0 / (load(c, k + 1) * load(c, k + 2)), k), n)
+        end
         # an array that isn't the same one in every iteration
         alternate(a::Ptr32, c::Ptr32, d::Ptr32, n::Int) =
             levels(k -> store!(a, load(ifelse(isodd(k), c, d), 1) - load(c, k), k), n)
@@ -86,6 +95,9 @@
     @test loads(ir) == 1
     @test count("fmul", loop_body(ir)) == 2
     @test count("fmul", loop_body(code(mod.product_divergence; fma_contraction=false))) == 1
+    @test count("fmul", loop_body(code(mod.marked_divergence; fma_contraction=false))) == 2
+    @test count("fmul", code(mod.repeated_product)) ==
+          count("fmul", code(mod.repeated_product; disable="F73"))
     ir = code(mod.accumulate)
     @test loads(ir) == 1
 
@@ -95,7 +107,10 @@
     # nothing is carried past something that could overwrite it
     @test loads(code(mod.difference; alias_classes=nothing)) == 2
     ir = code(mod.overwrite)
-    @test phis(ir) <= 1 && occursin("store float", ir)
+    body = loop_body(ir)
+    stored = match(r"phi float [^\n]*\[ (%\S+), %(L\w*) \]", body)
+    @test loads(ir) == 1 && phis(ir) == 1
+    @test stored[2] == match(r"^\w+", body).match && occursin("$(stored[1]) = fsub", body)
     @test loads(code(mod.first_overlap, Tuple{Ptr32,Ptr32,Int,Int})) == 2
     @test phis(code(mod.conditional)) == 0
     @test phis(code(mod.synchronized)) == 0
