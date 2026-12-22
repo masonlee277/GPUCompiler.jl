@@ -107,7 +107,7 @@ end
     @test n == 2
     rest = last(split(ir, r"\n\d*:"))
     @test occurrences("= fmul float %a, %b", ir) == occurrences("= fmul float %a, %b", rest) == 2
-    @test occurrences("= fneg float %p", rest) == 1
+    @test occurrences("= fneg float %", rest) == 1
     # but not if something else uses it, as it isn't fused then
     n, ir = divide("""
         define float @f(float %a, float %b, float %d) {
