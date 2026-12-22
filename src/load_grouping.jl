@@ -5,7 +5,12 @@
 # before the stores in front of it, it leaves loads behind long computations, and it splits a block at
 # every division that has a slow path. A thread then waits for memory once per array instead of once
 # for all of them. This pass moves stores behind the loads of their block that they cannot affect, and
-# in loops it moves the loads to the first one. The same instructions compute the same values.
+# loads to the first one. The same instructions compute the same values.
+#
+# Only innermost loops change, such as those over the levels of a column: a thread that waits in every
+# iteration takes long, and few threads that can run in the meantime fit if it holds many registers.
+# In a kernel without a loop, other threads hide the few waits. Those that copy arrays one after the
+# other even take longer if they load from all arrays at once (15 % for ten arrays on a Tesla T4).
 
 is_simple(inst::Union{LLVM.LoadInst,LLVM.StoreInst}) = !inst.volatile && !LLVM.isatomic(inst)
 
@@ -127,10 +132,10 @@ function group_loads!(f::LLVM.Function, loops::LoopInfo; hoist::Bool=true)
     forms = LinearForms(f.parent.datalayout; exact=true)
     count = 0
     for bb in f.blocks
-        count += sink_stores!(forms, bb)
         loop = loops[bb]
-        hoist && loop !== nothing && isempty(loop.subloops) || continue
-        count += hoist_loads!(forms, bb)
+        loop !== nothing && isempty(loop.subloops) || continue
+        count += sink_stores!(forms, bb)
+        hoist && (count += hoist_loads!(forms, bb))
     end
     return count > 0
 end

@@ -1,13 +1,18 @@
 using .IRPasses: transform
 
 @testset "stores behind loads" begin
-    # the order of the memory accesses in a block after the pass, named by their first operand
-    function order(body; args="ptr addrspace(1) %a, ptr addrspace(1) %b", metadata="")
+    # the order of the memory accesses in a loop after the pass, named by their first operand
+    function order(body; args="ptr addrspace(1) %a, ptr addrspace(1) %b", metadata="", loop=true)
         ir = """
             declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)
             declare float @llvm.fabs.f32(float)
-            define void @f($args, float %x, float %y, i64 %n) {
+            define void @f($args, float %x, float %y, i64 %n, i1 %again) {
+            entry:
+              br label %body
+            body:
             $body
+              br i1 $(loop ? "%again" : "false"), label %$(loop ? "body" : "exit"), label %exit
+            exit:
               ret void
             }
             $metadata
@@ -39,6 +44,8 @@ using .IRPasses: transform
         store float %vb, ptr addrspace(1) %b, align 4, $in_b
         """
     @test order(update * second(); metadata=scopes) == "a b %va %vb"
+    # a kernel that does this once has other threads to run in the meantime
+    @test order(update * second(); metadata=scopes, loop=false) == "a %va b %vb"
     # nothing is known about the arrays
     unknown(body) = replace(body, ", $in_a" => "", ", $in_b" => "")
     @test order(unknown(update * second())) == "a %va b %vb"
