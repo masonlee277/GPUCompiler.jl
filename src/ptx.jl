@@ -653,7 +653,8 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     end
     if !target.fastmath
         if target.prec_div == 0 && is_enabled(target, "F54div")
-            lower_fdiv!(mod, "llvm.nvvm.div.approx.f")
+            # (with `ftz`, back-ends select an instruction with `.ftz` for the flag)
+            target.ftz ? lower_fdiv!(mod, "llvm.nvvm.div.approx.f") : approximate_fdiv!(mod)
         elseif target.prec_div < 2 && target.backend !== :nvvm      # (libNVVM has an option for it)
             lower_fdiv!(mod, "llvm.nvvm.div.full")
         end
@@ -847,12 +848,40 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
     return (n_groups=n_groups, n_fdivs_rewritten=n_rewritten)
 end
 
+# Have the back-end select `div.approx` for the f32 divisions, also where an earlier pass has
+# chosen `div.full`. They stay instructions with a flag: with calls of the intrinsic instead,
+# libNVVM has kept three branches on the same condition that it writes as one otherwise.
+#
+# Of a divisor above 2^126, whose reciprocal is subnormal, `div.approx` makes 0, and `div.full`
+# scales that, too. For all others, they give the same bits. So does `rcp.approx`, which back-ends
+# select for `1 / x` with the flag, and which scales all divisors.
+function approximate_fdiv!(mod::LLVM.Module)
+    f32 = LLVM.FloatType()
+    changed = false
+    if haskey(mod.functions, "llvm.nvvm.div.full")
+        @dispose builder=IRBuilder() begin
+            for use in collect(mod.functions["llvm.nvvm.div.full"].uses)
+                call = use.user::LLVM.CallInst
+                position!(builder, LLVM.before(call))
+                replace_uses!(call, fdiv!(builder, call.arguments...))
+                erase!(call)
+                changed = true
+            end
+        end
+    end
+    for f in mod.functions, bb in f.blocks, inst in bb.instructions
+        inst isa LLVM.FDivInst || continue
+        T = inst.value_type
+        T == f32 || (T isa LLVM.VectorType && T.element_type == f32) || continue
+        inst.fast_math.afn = true
+        changed = true
+    end
+    return changed
+end
+
 # Lower the f32 divisions that are left to an approximate instruction, also where an earlier pass
 # has chosen `div.full`. Always one without `.ftz`: it scales subnormal divisors by 2^24, while
 # `0 / x` with a flushed `x` is NaN behind a check of `x == 0` that doesn't flush.
-#
-# Of a divisor above 2^126, whose reciprocal is subnormal, `div.approx` makes 0, and `div.full`
-# scales that, too. For all others, they give the same bits.
 function lower_fdiv!(mod::LLVM.Module, intrinsic::String)
     f32 = LLVM.FloatType()
     is_f32(T) = T == f32 || (T isa LLVM.VectorType && T.element_type == f32)

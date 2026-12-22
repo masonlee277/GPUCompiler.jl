@@ -36,6 +36,28 @@ end
         @test division(; backend, prec_div=2) == "div.rn.f32"
     end
 
+    @testset "divisions stay instructions" begin
+        _, ir = transform_function("""
+            declare float @llvm.nvvm.div.full(float, float)
+            define float @f(float %a, float %b, <2 x float> %v, double %d) {
+              %x = fdiv float %a, %b
+              %y = call float @llvm.nvvm.div.full(float %x, float %b)
+              %w = fdiv <2 x float> %v, %v
+              %e = extractelement <2 x float> %w, i32 0
+              %z = fadd float %y, %e
+              %q = fdiv double %d, %d
+              %t = fptrunc double %q to float
+              %s = fadd float %z, %t
+              ret float %s
+            }""") do f
+            GPUCompiler.approximate_fdiv!(LLVM.parent(f))
+        end
+        @test count("fdiv afn float", ir) == 2
+        @test count("fdiv afn <2 x float>", ir) == 1
+        @test count("fdiv double", ir) == 1
+        @test !occursin("call", ir)
+    end
+
     # NVIDIA documents the error of `div.approx` for divisors from 2^-126 on, but not that it
     # scales smaller ones by 2^24, without which `0 / b` would be NaN. So look at the machine code.
     @testset "scaling of subnormal divisors, $arch" for arch in ("sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_90a", "sm_100", "sm_100a", "sm_120")
