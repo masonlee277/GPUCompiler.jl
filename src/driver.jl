@@ -284,7 +284,11 @@ function deferred_job(@nospecialize(spec), @nospecialize(job::CompilerJob))
         return spec.world == job.world ? spec : CompilerJob(spec; world=job.world)
     end
     ft, tt = spec
-    return CompilerJob(methodinstance(ft, tt, method_table_view(job)), job.config, job.world)
+    source = methodinstance(ft, tt, method_table_view(job))
+    # (the caller of a kernel says how large the blocks of that kernel are)
+    config = source == job.source ? job.config :
+             CompilerConfig(job.config; target=without_block_size(job.config.target))
+    return CompilerJob(source, config, job.world)
 end
 
 # In a module that Julia generated, give the legacy markers in the code of requests the

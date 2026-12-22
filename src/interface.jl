@@ -81,6 +81,9 @@ syncscope_memory(@nospecialize(target::AbstractCompilerTarget)) = false
 
 dwarf_version(target::AbstractCompilerTarget) = Int32(4) # It seems every target supports v4 bar cuda
 
+# the target for a kernel that is launched with thread blocks of any size
+without_block_size(@nospecialize(target::AbstractCompilerTarget)) = target
+
 # If your target performs nested compilation, this function should reconstruct your target with a new inner target
 nest_target(target::AbstractCompilerTarget, parent::AbstractCompilerTarget) = target
 
