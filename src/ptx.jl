@@ -543,7 +543,6 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
         apply_transcendental_diet_pre_opt!(mod, job.config.target.math_diet;
                                            ftz=job.config.target.ftz)
     end
-    split_ordinary_powers!(job, mod)
     # Decoupled FTZ: allow IEEE 0.5-ULP normal-float FTZ (`div.rn.ftz.f32`)
     # independently of monolithic `fastmath` algebraic reassociation.
     if job.config.target.ftz
