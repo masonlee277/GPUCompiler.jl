@@ -222,6 +222,7 @@ function emit_run!(builder::IRBuilder, run, reciprocals, checks, bounds)
     end
     exact = foldl((x, y) -> and!(builder, x, y), conditions)
 
+    repeat_fused_products!(first(run))
     head = LLVM.parent(first(run))
     slow = LLVM.split_block_and_insert_if_then!(not!(builder, exact), first(run); weights=(1, 2000))
     position!(builder, LLVM.before(first(run)))

@@ -92,6 +92,34 @@ end
     @test n == 4
     @test occurrences(r"br i1", ir) == 2
 
+    # a product that is fused into a sum stays in its block
+    n, ir = divide("""
+        define float @f(float %a, float %b, float %d) {
+          %p = fmul float %a, %b
+          %n = fneg float %p
+          %x = fdiv float %a, %d
+          %s = fadd float %x, %p
+          %y = fdiv float %b, %d
+          %t = fadd float %y, %n
+          %r = fsub float %s, %t
+          ret float %r
+        }""")
+    @test n == 2
+    rest = last(split(ir, r"\n\d*:"))
+    @test occurrences("= fmul float %a, %b", ir) == occurrences("= fmul float %a, %b", rest) == 2
+    @test occurrences("= fneg float %p", rest) == 1
+    # but not if something else uses it, as it isn't fused then
+    n, ir = divide("""
+        define float @f(float %a, float %b, float %d) {
+          %p = fmul float %a, %b
+          %x = fdiv float %p, %d
+          %y = fdiv float %b, %d
+          %s = fadd float %x, %p
+          %r = fsub float %s, %y
+          ret float %r
+        }""")
+    @test occurrences("= fmul float %a, %b", ir) == 1
+
     # fast divisions have a cheaper lowering
     n, ir = divide(replace(shared, "fdiv float" => "fdiv afn float"))
     @test n == 0
