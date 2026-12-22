@@ -73,9 +73,9 @@ llvm_syncscope(::GCNCompilerTarget, name::String) =
 function isintrinsic(@nospecialize(job::CompilerJob{GCNCompilerTarget}), fn::String)
     startswith(fn, "llvm.amdgcn.") && return true
     # The ROCm device libraries use `llvm.frexp` and `llvm.ldexp`, which were only added in
-    # LLVM 17, so they are not recognized as intrinsics by older versions of LLVM.
-    # Final code generation knows how to lower them, so accept them here.
-    return startswith(fn, "llvm.frexp.") || startswith(fn, "llvm.ldexp.")
+    # LLVM 17, and `llvm.exp10`, added in LLVM 18, so they are not recognized as intrinsics by
+    # older versions of LLVM. Final code generation knows how to lower them, so accept them here.
+    return any(name -> startswith(fn, name), ("llvm.frexp.", "llvm.ldexp.", "llvm.exp10."))
 end
 
 pass_by_ref(@nospecialize(job::CompilerJob{GCNCompilerTarget})) = true

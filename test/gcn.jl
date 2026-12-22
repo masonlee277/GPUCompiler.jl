@@ -902,6 +902,33 @@ end
     end
 end
 
+@testset "intrinsics of newer versions of LLVM" begin
+    # the ROCm device libraries call them, and Julia's LLVM may not know them
+    mod = @eval module $(gensym())
+        newer(x) = Base.llvmcall(("""
+            declare float @llvm.exp10.f32(float)
+            declare float @llvm.ldexp.f32.i32(float, i32)
+            define float @entry(float %x) alwaysinline {
+                %y = call float @llvm.exp10.f32(float %x)
+                %z = call float @llvm.ldexp.f32.i32(float %y, i32 2)
+                ret float %z
+            }""", "entry"), Float32, Tuple{Float32}, x)
+        unknown(x) = ccall("extern exp10_of_nobody", llvmcall, Float32, (Float32,), x)
+        function kernel(ptr, x)
+            unsafe_store!(ptr, newer(x))
+            return
+        end
+        function invalid_kernel(ptr, x)
+            unsafe_store!(ptr, unknown(x))
+            return
+        end
+    end
+    types = Tuple{Ptr{Float32}, Float32}
+    asm, _ = GCN.code_execution(mod.kernel, types)
+    @test occursin("v_exp_f32", asm)
+    @test_throws InvalidIRError GCN.code_execution(mod.invalid_kernel, types)
+end
+
 @testset "LLVM intrinsics" begin
     # issue #13 (a): cannot select trunc
     mod = @eval module $(gensym())
