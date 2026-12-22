@@ -28,6 +28,23 @@ function are_disjoint(forms::LinearForms, store::LLVM.StoreInst,
     return !(-bytes < constant_term(distance) < other_bytes)
 end
 
+function has_side_effects(assembly::LLVM.InlineAsm)
+    @static if LLVM.version() >= v"18"
+        return LLVM.API.LLVMGetInlineAsmHasSideEffects(assembly) |> Bool
+    else
+        return occursin("asm sideeffect", string(assembly))
+    end
+end
+
+# Does the call only compute a value from its arguments? Besides intrinsics, that is assembly such as
+# the copies that hide how `narrow_argument_offsets!` computes an index.
+function only_computes(call::LLVM.CallBase)
+    LLVM.effective_memory_effects(call).access === :none || return false
+    callee = call.called_operand
+    return callee isa LLVM.InlineAsm ? !has_side_effects(callee) :
+           startswith(intrinsic_name(call), "llvm.")
+end
+
 # Can the access and this instruction change places, as far as memory is concerned?
 function can_pass(forms::LinearForms, access::Union{LLVM.LoadInst,LLVM.StoreInst},
                   inst::LLVM.Instruction)
@@ -36,9 +53,7 @@ function can_pass(forms::LinearForms, access::Union{LLVM.LoadInst,LLVM.StoreInst
         access isa LLVM.StoreInst && return are_disjoint(forms, access, inst)
         return inst isa LLVM.LoadInst || are_disjoint(forms, inst, access)
     elseif inst isa LLVM.CallBase
-        name = intrinsic_name(inst)
-        return startswith(name, "llvm.") &&
-               (LLVM.effective_memory_effects(inst).access === :none || name == "llvm.assume")
+        return only_computes(inst) || intrinsic_name(inst) == "llvm.assume"
     else
         return !(inst isa Union{LLVM.TerminatorInst,LLVM.FenceInst,LLVM.AtomicRMWInst,
                                 LLVM.AtomicCmpXchgInst})
@@ -67,7 +82,7 @@ loads_global_memory(inst) =
     inst isa LLVM.LoadInst && inst.pointer_operand.value_type.addrspace in (0, 1)
 
 # The places of the instructions that have to move along with a load to compute its address, or
-# `nothing` if that takes more than integer arithmetic.
+# `nothing` if that takes more than arithmetic.
 function address_instructions(load::LLVM.LoadInst, places::Dict{LLVM.Value,Int})
     needed = Set{Int}()
     remaining = LLVM.Value[load.pointer_operand]
@@ -75,7 +90,8 @@ function address_instructions(load::LLVM.LoadInst, places::Dict{LLVM.Value,Int})
         value = pop!(remaining)
         haskey(places, value) && !(places[value] in needed) || continue
         value.value_type isa Union{LLVM.IntegerType,LLVM.PointerType} || return nothing
-        value isa Union{LLVM.LoadInst,LLVM.CallBase,LLVM.AtomicRMWInst} && return nothing
+        value isa Union{LLVM.LoadInst,LLVM.AtomicRMWInst} && return nothing
+        value isa LLVM.CallBase && !only_computes(value) && return nothing
         push!(needed, places[value])
         append!(remaining, value.operands)
     end

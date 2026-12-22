@@ -142,6 +142,23 @@ end
     for inst in ("fence acquire", "call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)", "call void @f(float %q)")
         @test order(inst * "\n" * load_b) == (false, "pa la q $(first(split(inst))) i pb last")
     end
+    # an index that is hidden behind assembly comes along, unless the assembly does more than compute
+    hidden(assembly, attributes) = """
+        %n32 = trunc i64 %k to i32
+        %h = call i32 asm $assembly(i32 %n32) $attributes
+        %i = zext i32 %h to i64
+        %pb = getelementptr inbounds float, ptr addrspace(1) %b, i64 %i
+        %last = load float, ptr addrspace(1) %pb, align 4, $in_b
+        """
+    copied = "\"mov.b32 \$0, \$1;\", \"=r,r\""
+    @test order(hidden(copied, "nounwind memory(none)")) == (true, "pa la n32 h i pb last q")
+    @test order(hidden(copied, "nounwind")) == (false, "pa la q n32 h i pb last")
+    @test order(hidden("sideeffect " * copied, "nounwind memory(none)")) == (false, "pa la q n32 h i pb last")
+    # nor does it keep other loads behind it
+    between(assembly, attributes) = "%h = call i32 asm $assembly(i32 7) $attributes\n" * load_b
+    @test order(between(copied, "nounwind memory(none)")) == (true, "pa la i pb last q h")
+    @test order(between(copied, "nounwind")) == (false, "pa la q h i pb last")
+    @test order(between("sideeffect " * copied, "nounwind memory(none)")) == (false, "pa la q h i pb last")
     # an address that depends on data stays where it is
     @test order("""
         %i = fptosi float %q to i64
