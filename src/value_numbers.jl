@@ -29,7 +29,9 @@ function value_number(n::ValueNumbers, v::Value)
 end
 
 function value_key(n::ValueNumbers, v::Value)
-    operation() = operation_key(v, [value_number(n, operand) for operand in operands_of(v)])
+    # (back-ends merge equal operations with different fast-math flags)
+    operation() = operation_key(v, [value_number(n, operand) for operand in operands_of(v)];
+                                with_flags=n.strict)
     n.strict && return is_pure(v) ? operation() : v
     if int_width(v) in (32, 64)
         form = linear_form(n.forms, v)

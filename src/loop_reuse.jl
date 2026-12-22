@@ -77,7 +77,7 @@ is_pure(inst::LLVM.CallInst) =
 number!(r::LoopReuse, key) = get!(() -> length(r.numbers) + 1, r.numbers, key)
 
 # the key of an operation on operands with these numbers
-function operation_key(inst::LLVM.Instruction, operands::Vector{Int})
+function operation_key(inst::LLVM.Instruction, operands::Vector{Int}; with_flags::Bool=true)
     is_comparison = inst isa Union{LLVM.ICmpInst,LLVM.FCmpInst}
     details = is_comparison ? inst.predicate :
               inst isa LLVM.CallInst ? intrinsic_name(inst) :
@@ -89,7 +89,7 @@ function operation_key(inst::LLVM.Instruction, operands::Vector{Int})
     elseif is_commutative(inst)
         operands = [sort(operands[1:2]); operands[3:end]]
     end
-    flags = LLVM.supports_fast_math(inst) ? NamedTuple(inst.fast_math) : nothing
+    flags = with_flags && LLVM.supports_fast_math(inst) ? NamedTuple(inst.fast_math) : nothing
     return (inst.opcode, string(inst.value_type), details, flags, operands)
 end
 
