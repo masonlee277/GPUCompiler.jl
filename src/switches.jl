@@ -1,0 +1,10 @@
+# turning off optional optimizations, by the identifiers in a comma-separated list
+#
+# The list is part of the compiler target, and thus of every cache key, so that code compiled
+# with other settings is never reused. It is read from the environment when a target is
+# created, and can be overridden with the `disable` keyword of the target.
+
+default_disabled() = get(ENV, "AEOLUS_INFRA_DISABLE", "")
+
+is_enabled(target::AbstractCompilerTarget, id::String) =
+    !any(name -> strip(name) == id, eachsplit(target.disable, ','))

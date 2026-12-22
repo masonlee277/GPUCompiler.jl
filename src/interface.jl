@@ -728,6 +728,35 @@ kernel_argument_streaming_stores(@nospecialize(job::CompilerJob)) = false
 # an iterable of eligible alias class IDs.
 kernel_argument_l2_256b_loads(@nospecialize(job::CompilerJob)) = false
 
+# How far the accesses of a kernel are from the pointers in its arguments, as established by
+# the caller of the kernel (e.g. from the size of the arrays it launches the kernel with).
+# Returns `nothing`, or a vector of `(arg, offset, bits)` tuples: every byte the kernel
+# accesses through the pointer stored at byte `offset` of Julia-level argument `arg` (as in
+# `kernel_argument_alias_classes`) is at most `2^bits - 2^24` bytes from that pointer, before
+# or after it. The compiled code is only valid for arguments that satisfy these facts, so
+# they need to be part of the job's params.
+kernel_argument_reach(@nospecialize(job::CompilerJob)) = nothing
+
+# How a target adds the offset of an array element to the address of the array. Used to pick
+# the form of offsets that are known to fit in 32 bits (see `kernel_argument_reach`).
+Base.@kwdef struct OffsetAddressing
+    # whether loads and stores can add a 32-bit byte offset in a register to a 64-bit address.
+    # without this, every array gets its own address from a widening multiply-add
+    register_offset::Bool
+    # whether that offset can also be a (signed) 64-bit one
+    wide_offset::Bool = true
+    # loads and stores can add constants from `-max_immediate` up to `max_immediate`
+    max_immediate::Int
+end
+
+# Returns `nothing` for targets that shouldn't use 32-bit offsets.
+offset_addressing(@nospecialize(target::AbstractCompilerTarget)) = nothing
+
+# Inline assembly and constraints of an instruction that copies a register of `width` bits, and
+# that the assembler removes. Returns `nothing` if the back-end doesn't need to be kept from
+# looking through a value.
+copy_assembly(@nospecialize(target::AbstractCompilerTarget), width::Int) = nothing
+
 # Does the target need to pass kernel arguments by value?
 pass_by_value(@nospecialize(job::CompilerJob)) = true
 

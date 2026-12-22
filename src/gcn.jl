@@ -17,6 +17,9 @@ Base.@kwdef struct GCNCompilerTarget <: AbstractCompilerTarget
     # optional launch bounds (scalar or per-dimension; flattened to their product)
     minthreads::Union{Nothing,Int,NTuple{<:Any,Int}} = nothing
     maxthreads::Union{Nothing,Int,NTuple{<:Any,Int}} = nothing
+
+    # optional optimizations to leave out, see `is_enabled`
+    disable::String = default_disabled()
 end
 
 function Base.hash(target::GCNCompilerTarget, h::UInt)
@@ -25,6 +28,7 @@ function Base.hash(target::GCNCompilerTarget, h::UInt)
     h = hash(target.backend, h)
     h = hash(target.minthreads, h)
     h = hash(target.maxthreads, h)
+    h = hash(target.disable, h)
     h
 end
 GCNCompilerTarget(dev_isa; kwargs...) = GCNCompilerTarget(; dev_isa, kwargs...)
@@ -79,6 +83,12 @@ pass_by_ref(@nospecialize(job::CompilerJob{GCNCompilerTarget})) = true
 # AMD GPUs have fused multiply-add, so `fma` should use the hardware instruction rather than
 # Julia's Float64-based `fma_emulated` fallback.
 have_fma(@nospecialize(target::GCNCompilerTarget), T::Type) = true
+
+# global loads and stores add an unsigned 32-bit offset in a VGPR to a base address in SGPRs,
+# and a signed immediate of 13 bits (12 bits on GFX10)
+offset_addressing(target::GCNCompilerTarget) = is_enabled(target, "F56") ?
+    OffsetAddressing(; register_offset=true, wide_offset=false,
+                       max_immediate=startswith(target.dev_isa, "gfx10") ? 2^11 : 2^12) : nothing
 
 function finish_module!(@nospecialize(job::CompilerJob{GCNCompilerTarget}),
                         mod::LLVM.Module, entry::LLVM.Function)
