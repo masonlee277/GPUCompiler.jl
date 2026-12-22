@@ -431,7 +431,7 @@ function share_index!(n::OffsetNarrower, accesses::Vector{ArgumentAccess};
         bias = in_bytes && !nonnegative && !wide_offset ? Int64(2)^31 : Int64(0)
         bias == 0 || (i = xor!(n.builder, i, Int32Constant(bias)))
         # (in a loop, the back-end steps from one iteration to the next instead)
-        in_loop || (i = opaque!(n, i))
+        in_loop || (i = opaque!(n, i, copy_assembly(n.target, 32)))
         extend! = in_bytes && (nonnegative || bias != 0) ? zext! : sext!
         index_arrays!(n, group, leaves, extend!(n.builder, i, LLVM.Int64Type()), c; unit, bias)
     end
@@ -445,7 +445,9 @@ function index_arrays!(n::OffsetNarrower, accesses, leaves, index::Value, c::Int
     for pointer in unique(access.pointer for access in accesses)
         own = filter(access -> access.pointer == pointer, accesses)
         position!(n.builder, LLVM.before(common_position(n, own, leaves, pointer)))
-        base = bias == 0 ? pointer : index_pointer!(n, pointer, 0, Int64Constant(-bias))
+        base = bias == 0 ? pointer :
+               opaque!(n, index_pointer!(n, pointer, 0, Int64Constant(-bias)),
+                       base_copy_assembly(n.target))
         address = index_pointer!(n, base, unit, index)
         for access in own
             position!(n.builder, LLVM.before(access.inst))
@@ -510,19 +512,19 @@ function share_induction!(n::OffsetNarrower, form::LinearForm, accesses, unit::I
     append!(offset.incoming, [(index, loop.preheader), (next, loop.latch)])
 
     position!(n.builder, LLVM.after_phis(loop.header))
-    index_arrays!(n, accesses, (leaf,), opaque!(n, offset), c)
+    offset_copy = opaque!(n, offset, copy_assembly(n.target, 64))
+    index_arrays!(n, accesses, (leaf,), offset_copy, c)
     return true
 end
 
-# Hide how an index was computed from the back-end, which would otherwise distribute the
+# Hide how a value was computed from the back-end, which would otherwise distribute the
 # multiplication by the element size over the sum, or give every array its own induction
-# variable.
-function opaque!(n::OffsetNarrower, index::Value)
-    T = index.value_type
-    copy = copy_assembly(n.target, Int(T.width))
-    copy === nothing && return index
+# variable. `assembly` is a copy from `copy_assembly` or `base_copy_assembly`.
+function opaque!(n::OffsetNarrower, value::Value, assembly)
+    assembly === nothing && return value
+    T = value.value_type
     ft = LLVM.FunctionType(T, [T])
-    call = call!(n.builder, ft, LLVM.InlineAsm(ft, copy..., false), [index])
+    call = call!(n.builder, ft, LLVM.InlineAsm(ft, assembly..., false), [value])
     _mark_call_readnone!(call)
     return call
 end

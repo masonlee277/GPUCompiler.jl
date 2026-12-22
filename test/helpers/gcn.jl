@@ -8,8 +8,12 @@ import ..TestRuntime
 struct CompilerParams <: AbstractCompilerParams
     patch::Bool
     exception_sites::Bool
-    CompilerParams(patch::Bool=false, exception_sites::Bool=false) = new(patch, exception_sites)
+    argument_reach::Any
+    CompilerParams(patch::Bool=false, exception_sites::Bool=false, argument_reach=nothing) =
+        new(patch, exception_sites, argument_reach)
 end
+GPUCompiler.kernel_argument_reach(@nospecialize(job::CompilerJob{GCNCompilerTarget,CompilerParams})) =
+    job.config.params.argument_reach
 GPUCompiler.runtime_module(::CompilerJob{<:Any,CompilerParams}) = TestRuntime
 GPUCompiler.uses_exception_sites(@nospecialize(job::CompilerJob{GCNCompilerTarget,CompilerParams})) =
     job.config.params.exception_sites
@@ -22,11 +26,12 @@ function create_job(@nospecialize(func), @nospecialize(types); dev_isa="gfx900",
                     backend::Symbol=:external,
                     minthreads=nothing, maxthreads=nothing,
                     disable=GPUCompiler.default_disabled(),
-                    patch::Bool=false, exception_sites::Bool=false, kwargs...)
+                    patch::Bool=false, exception_sites::Bool=false, argument_reach=nothing,
+                    kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = GCNCompilerTarget(; dev_isa, backend, minthreads, maxthreads, disable)
-    params = CompilerParams(patch, exception_sites)
+    params = CompilerParams(patch, exception_sites, argument_reach)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
     CompilerJob(source, config), kwargs
 end

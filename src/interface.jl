@@ -760,6 +760,9 @@ offset_addressing(@nospecialize(target::AbstractCompilerTarget)) = nothing
 # looking through a value.
 copy_assembly(@nospecialize(target::AbstractCompilerTarget), width::Int) = nothing
 
+# The same for a base address that all threads of a wavefront share.
+base_copy_assembly(@nospecialize(target::AbstractCompilerTarget)) = nothing
+
 # The 64-bit integers in the kernel's arguments that are known to be between -2^30 and 2^30, as a
 # vector of `(arg, offset)` tuples that locate them like `kernel_argument_alias_classes` does.
 # Like the reach, this needs to be part of the job's params.

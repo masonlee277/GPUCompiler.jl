@@ -90,6 +90,9 @@ offset_addressing(target::GCNCompilerTarget) = is_enabled(target, "F56") ?
     OffsetAddressing(; register_offset=true, wide_offset=false,
                        max_immediate=startswith(target.dev_isa, "gfx10") ? 2^11 : 2^12) : nothing
 
+# (the back-end would move the constant of a biased base to the offset, and add them in VGPRs)
+base_copy_assembly(::GCNCompilerTarget) = ("", "=s,0")
+
 reuses_loop_values(target::GCNCompilerTarget) = is_enabled(target, "F73")
 
 demotes_integers(target::GCNCompilerTarget) = is_enabled(target, "F19")
