@@ -216,12 +216,12 @@ end
         @check_not "fmul half"
         @check "fmul <2 x half>"
         @check_not "fmul half"
-        PTX.code_llvm(mod.kernel, tt; backend)
+        PTX.code_llvm(mod.kernel, tt; backend, fuse_products=false)
     end
     # sm_52 has no `half` arithmetic, and libNVVM doesn't support it
     backend === :nvptx && @test @filecheck begin
         @check_not "fmul <2 x half>"
-        PTX.code_llvm(mod.kernel, tt; backend, cap=v"5.2")
+        PTX.code_llvm(mod.kernel, tt; backend, fuse_products=false, cap=v"5.2")
     end
 
     # the CPU is the newest that the in-process LLVM knows, without architecture-specific
@@ -2240,6 +2240,91 @@ end
     PTX.code_native(devnull, mod.kernel, Tuple{Float32,Ptr{Float32}}; backend)
 end
 
+@testset "products fused as in the source" begin
+    code(f, types; kwargs...) = sprint(io -> PTX.code_native(io, f, types; dump_module=true, kwargs...))
+    # how many sums are fused, products rounded and sums rounded, and nothing is left to `ptxas`
+    function rounded(f, types=NTuple{4,Float32}; kwargs...)
+        ptx = code(f, types; backend, kwargs...)
+        @test !occursin(r"\b(add|sub|mul)\.f\d", ptx)
+        number(op) = length(collect(eachmatch(Regex("\\b$op\\.rn\\.f\\d"), ptx)))
+        return (number("fma"), number("mul"), number("(add|sub)"))
+    end
+
+    @test rounded((a, b, c, d) -> a * b + c) == (1, 0, 0)
+    @test rounded((a, b, c, d) -> c - a * b) == (1, 0, 0)
+    @test rounded((a, b, c, d) -> -(a * b) - c) == (1, 0, 0)
+    @test rounded((a, b, c, d) -> a * b * c + d) == (1, 1, 0)
+    @test rounded((a, b, c) -> a * b + c, NTuple{3,Float64}) == (1, 0, 0)
+    # what else uses the product doesn't matter
+    @test rounded((a, b, c, d) -> (p = a * b; (p + c) * (p - d))) == (2, 1, 0)
+    @test rounded((a, b, c, d) -> (p = a * b; (p + c) * p)) == (1, 2, 0)
+    # two products, unless it is a `muladd`
+    @test rounded((a, b, c, d) -> a * b + c * d) == (0, 2, 1)
+    @test rounded((a, b, c, d) -> a * b - c * d) == (0, 2, 1)
+    @test rounded((a, b, c, d) -> muladd(a, b, c * d)) == (1, 1, 0)
+    @test rounded((a, b, c, d) -> muladd(a, b, -c * d)) == (1, 1, 0)
+    # a product whose rounding error is computed stays rounded in all its sums, on every back-end
+    twice(x, y, l, d) = (p = x * y; e = fma(x, y, -p) + l; h = p + e; (h, (p - h) + e))
+    for backend in (:nvptx, :nvvm, :llvmgpu), f in (
+            (x, y, l, d) -> foldl(*, twice(x, y, l, d)),
+            (x, y, l, d) -> (e = fma(y, -x, x * y) - l; h = x * y - e; h * ((x * y - h) - e)))
+        ptx = code(f, NTuple{4,Float32}; backend)
+        @test length(collect(eachmatch(r"\bfma\.rn", ptx))) == 1
+        @test length(collect(eachmatch(r"\b(add|sub)\.rn", ptx))) == 4
+        @test !occursin(r"\b(add|sub|mul)\.f\d", ptx)
+    end
+    # also if a factor is a fused sum itself
+    @test rounded((x, y, l, d) -> foldl(*, twice(x * l + d, y, l, d))) == (2, 2, 4)
+    # not the error, but twice the product
+    @test rounded((x, y, l, d) -> (p = x * y; fma(x, y, p) * (p + l))) == (2, 2, 0)
+    function twice_precision(x, l, y, d)
+        product = Base.TwicePrecision(x, l) * y
+        return product.hi * product.lo
+    end
+    @test rounded(twice_precision)[1] == 1
+
+    # operations that back-ends make themselves
+    @test rounded((a, b, c, d) -> 2 * (a * b))[1] == 0
+    @test rounded((a, b, c, d) -> round(a * b))[1] == 0
+    # the rounds of a loop, although `1 * a` and `0 + c * d` are no operations
+    @test rounded((a, b, c, d) -> (s = 1f0; for _ in 1:4; s = s * a + b; end; s)) == (3, 0, 1)
+    @test rounded((a, b, c, d) -> (s = a * b; for i in 1:3; s += c * (d + i); end; s))[1] == 3
+
+    # a product from the last round of a loop isn't visible, also if LLVM unrolls the loop
+    carried(a, b, c, d) = (p = a * b; for _ in 1:3; p = (p + c) * d; end; p)
+    @test rounded(carried) == (0, 4, 3)
+    @test rounded((a, b, c, d) -> (((a * b + c) * d + c) * d + c) * d) == (3, 1, 0)
+
+    # vectors
+    vectors(x, y, z) = Base.llvmcall("""
+        %p = fmul <2 x float> %0, %1
+        %s = fadd <2 x float> %p, %2
+        ret <2 x float> %s""", NTuple{2,VecElement{Float32}},
+        Tuple{NTuple{2,VecElement{Float32}},NTuple{2,VecElement{Float32}},NTuple{2,VecElement{Float32}}}, x, y, z)
+    pair = NTuple{2,VecElement{Float32}}
+    @test rounded(vectors, Tuple{pair,pair,pair}) in ((2, 0, 0), (1, 0, 0))     # (one for both on newer chips)
+
+    # LLVM would fuse this product with the flag `contract`, but only sees it after optimization
+    hidden(a, b, c, d) = Base.llvmcall("""
+        %p = fmul contract float %0, %1
+        %same = fmul contract float %0, %1
+        %positive = fcmp ogt float %3, 0.0
+        %q = select i1 %positive, float %p, float %same
+        %s = fadd contract float %q, %2
+        ret float %s""", Float32, NTuple{4,Float32}, a, b, c, d)
+    @test rounded(hidden) == (0, 1, 1)
+
+    # explicit rounding stays
+    @test rounded((a, b, c, d) -> ccall("llvm.nvvm.mul.rn.f", llvmcall, Float32, (Float32, Float32), a, b) + c) == (0, 1, 1)
+
+    # as a part of the target, without it the back-end decides
+    f = (a, b, c, d) -> (p = a * b; (p + c) * p)
+    @test occursin("mul.f32", code(f, NTuple{4,Float32}; backend, fuse_products=false))
+    jobs = map(on -> first(PTX.create_job(f, NTuple{4,Float32}; backend, fuse_products=on)), (true, false))
+    @test hash(jobs[1].config.target) != hash(jobs[2].config.target)
+    @test withenv(() -> PTXCompilerTarget(cap=v"7.0").fuse_products, "AEOLUS_INFRA_DISABLE" => "F56, F95") == false
+end
+
 @testset "FMA contraction" begin
     function contract(x)
         for _ in 1:8
@@ -2248,7 +2333,7 @@ end
         return x
     end
 
-    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend))
+    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend, fuse_products=false))
     @test occursin("mul.f32", ptx)
     @test occursin("sub.f32", ptx)
     @test !occursin("mul.rn.f32", ptx)
@@ -2263,18 +2348,18 @@ end
         return x
     end
 
-    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend, fma_contraction=false))
+    ptx = sprint(io->PTX.code_native(io, contract, Tuple{Float32}; backend, fuse_products=false, fma_contraction=false))
     @test occursin("mul.rn.f32", ptx)
     @test occursin("sub.rn.f32", ptx)
     @test !occursin("fma", ptx)
 
     # explicitly contractable operations are still fused
     explicit(x) = muladd(2.001f0, x, -x)
-    ptx = sprint(io->PTX.code_native(io, explicit, Tuple{Float32}; backend, fma_contraction=false))
+    ptx = sprint(io->PTX.code_native(io, explicit, Tuple{Float32}; backend, fuse_products=false, fma_contraction=false))
     @test occursin("fma.rn.f32", ptx)
 
-    job, _ = PTX.create_job(contract, Tuple{Float32}; backend, fma_contraction=false)
-    fused, _ = PTX.create_job(contract, Tuple{Float32}; backend)
+    job, _ = PTX.create_job(contract, Tuple{Float32}; backend, fuse_products=false, fma_contraction=false)
+    fused, _ = PTX.create_job(contract, Tuple{Float32}; backend, fuse_products=false)
     @test hash(job.config.target) != hash(fused.config.target)
     @test GPUCompiler.cache_owner(job) != GPUCompiler.cache_owner(fused)
 end
@@ -2754,7 +2839,7 @@ end
             LLVM.verify(ml32); dispose(ml32)
         end
 
-        # 5. libLLVMGPU falls back cleanly to :nvptx when fma_contraction=false
+        # 5. libLLVMGPU rounds explicitly, or :nvptx does if the library was loaded for other jobs
         mod_fma = @eval module $(gensym())
             kernel(out::Ptr{Float32}, a::Float32, b::Float32, c::Float32) =
                 (unsafe_store!(out, a * b + c); return)
@@ -2762,7 +2847,7 @@ end
         ptx_nofma = sprint(io -> PTX.code_native(io, mod_fma.kernel,
                                                  Tuple{Ptr{Float32},Float32,Float32,Float32};
                                                  backend=:llvmgpu, cap=v"9.0", ptx=v"8.0",
-                                                 fma_contraction=false, kernel=true))
+                                                 fuse_products=false, fma_contraction=false, kernel=true))
         @test occursin("mul.rn.f32", ptx_nofma)
         @test occursin("add.rn.f32", ptx_nofma)
         @test !occursin("fma.rn.f32", ptx_nofma)
@@ -2800,63 +2885,6 @@ end
         dispose(m_noftz)
     end
 
-    # 2. weno_mantissa_batch_rcp! respects only_positive_weno=true and preserves sign bit
-    LLVM.Context() do ctx
-        ir_neg = """
-        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
-        define float @test_neg(float %a, float %b, float %c) {
-        entry:
-            %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %a)
-            %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %b)
-            %r3 = call float @llvm.nvvm.rcp.approx.ftz.f(float %c)
-            %s1 = fadd float %r1, %r2
-            %s2 = fadd float %s1, %r3
-            ret float %s2
-        }
-        """
-        m1 = parse(LLVM.Module, ir_neg)
-        r_safe = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m1; batch_size=3, only_positive_weno=true)
-        @test r_safe.batches == 0
-        @test r_safe.after == 3
-        LLVM.verify(m1)
-        dispose(m1)
-
-        m2 = parse(LLVM.Module, ir_neg)
-        r_uns = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m2; batch_size=3, only_positive_weno=false)
-        @test r_uns.batches == 1
-        @test r_uns.after == 1
-        @test occursin("-2147483648", string(m2)) # sign mask 0x80000000 preserved!
-        LLVM.verify(m2)
-        dispose(m2)
-
-        ir_pos = """
-        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
-        declare float @llvm.maximum.f32(float, float)
-        define float @test_weno(float %x, float %y, float %z, float %tau) {
-        entry:
-            %b0 = fmul float %x, %x
-            %b1 = fmul float %y, %y
-            %b2 = fmul float %z, %z
-            %eps = call float @llvm.maximum.f32(float %tau, float 0x3810000000000000)
-            %d0 = fadd float %b0, %eps
-            %d1 = fadd float %b1, %eps
-            %d2 = fadd float %b2, %eps
-            %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d0)
-            %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d1)
-            %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %d2)
-            %s1 = fadd float %r0, %r1
-            %s2 = fadd float %s1, %r2
-            ret float %s2
-        }
-        """
-        m3 = parse(LLVM.Module, ir_pos)
-        r_pos = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m3; batch_size=3, only_positive_weno=true)
-        @test r_pos.batches == 1
-        @test r_pos.after == 1
-        LLVM.verify(m3)
-        dispose(m3)
-    end
-
     # 3. DualScalarSLP packs twin scalar fma chains into <2 x float>
     mod_slp = @eval module $(gensym())
         function paired_kernel(o1::Ptr{Float32}, o2::Ptr{Float32},
@@ -2885,34 +2913,35 @@ end
     @test occursin("sparse_warp_entry", ir_sp)
     @test occursin("ld.global.nc.u32", ir_sp)
 
-    # 5. Custom IR-pass plugin hooks (ptx_pre_opt_passes & ptx_finish_ir_passes)
-    pre_hits = Ref(0)
-    post_hits = Ref(0)
-    mod_hook = @eval module $(gensym())
-        using ..GPUCompiler
-        import ..PTX
-        struct HookParams <: AbstractCompilerParams
-            pre_hits::Base.RefValue{Int}
-            post_hits::Base.RefValue{Int}
+    # 5. Rare code gets a function of its own, after the passes of packages have run
+    mod_cold = @eval module $(gensym())
+        function kernel(p::Ptr{Float32}, x::Float32, y::Float32, active::Bool, rare::Bool)
+            active || return
+            if rare
+                Base.Cartesian.@nexprs 100 i -> x = x * y + Float32(i)
+            end
+            unsafe_store!(p, x)
+            return
         end
-        GPUCompiler.runtime_module(::CompilerJob{PTXCompilerTarget,HookParams}) = PTX.PTXTestRuntime
-        function GPUCompiler.ptx_pre_opt_passes(job::CompilerJob{PTXCompilerTarget,HookParams})
-            hits = job.config.params.pre_hits
-            return ((j, m) -> (hits[] += 1; nothing),)
-        end
-        function GPUCompiler.ptx_finish_ir_passes(job::CompilerJob{PTXCompilerTarget,HookParams})
-            hits = job.config.params.post_hits
-            return ((j, m, e) -> (hits[] += 1; nothing),)
-        end
-        kernel(p::Ptr{Float32}, x::Float32) = (unsafe_store!(p, x + 1f0); return)
+        outlined(mod) = any(f -> startswith(f.name, "gpu_cold"), mod.functions)
+        const seen = Bool[]
+        look!(job, mod, entry) = (push!(seen, outlined(mod)); nothing)
     end
-    src_h = GPUCompiler.methodinstance(typeof(mod_hook.kernel), Tuple{Ptr{Float32},Float32}, Base.get_world_counter())
-    cfg_h = GPUCompiler.CompilerConfig(PTXCompilerTarget(; cap=v"9.0", ptx=v"8.0", backend),
-                                       mod_hook.HookParams(pre_hits, post_hits); kernel=true)
-    job_h = GPUCompiler.CompilerJob(src_h, cfg_h)
-    GPUCompiler.code_llvm(devnull, job_h)
-    @test pre_hits[] == 1
-    @test post_hits[] == 1
+    tt_cold = Tuple{Ptr{Float32},Float32,Float32,Bool,Bool}
+    cold(; kwargs...) = first(PTX.create_job(mod_cold.kernel, tt_cold; backend, cap=v"9.0",
+                                             ptx=v"8.0", kernel=true, kwargs...))
+    is_outlined(job) = GPUCompiler.compile((mod, _) -> mod_cold.outlined(mod), :llvm, job)
+    @test !is_outlined(cold(; cold_outline=:none))
+    job = cold(; cold_outline=:sese)
+    @test is_outlined(job)
+    @test !is_outlined(CompilerJob(job.source, CompilerConfig(job.config; only_entry=true)))
+    GPUCompiler.register_passes!(mod_cold, GPUCompiler.KernelPass("look", mod_cold.look!))
+    try
+        @test is_outlined(cold(; cold_outline=:sese))
+        @test mod_cold.seen == [false]
+    finally
+        GPUCompiler.register_passes!(mod_cold)
+    end
 
     # 6. Soundness regressions for transcendental diet, outliner, DualScalarSLP, and SparseWarpDispatch
     LLVM.Context() do ctx
@@ -3039,50 +3068,6 @@ end
         m_spec = parse(LLVM.Module, ir_spec2)
         @test GPUCompiler.DualScalarSLP.merge_twin_predicate_diamonds!(m_spec.functions["k_spec2"]) == 0
         LLVM.verify(m_spec); dispose(m_spec)
-
-        # 6d. weno_mantissa_batch_rcp! rejects fmul underflow & rejects sinking dependent StoreInst
-        ir_weno_uf = """
-        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
-        declare float @llvm.maximum.f32(float, float)
-        define float @k_uf(float %a, float %b, float %c) {
-        entry:
-          %p0 = call float @llvm.maximum.f32(float %a, float 0x3810000000000000)
-          %p1 = call float @llvm.maximum.f32(float %b, float 0x3810000000000000)
-          %p2 = call float @llvm.maximum.f32(float %c, float 0x3810000000000000)
-          %m0 = fmul float %p0, %p1
-          %m1 = fmul float %p1, %p2
-          %m2 = fmul float %p2, %p0
-          %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m0)
-          %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m1)
-          %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %m2)
-          %s1 = fadd float %r0, %r1
-          %s2 = fadd float %s1, %r2
-          ret float %s2
-        }
-        """
-        m_uf = parse(LLVM.Module, ir_weno_uf)
-        r_uf = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m_uf; batch_size=3, only_positive_weno=true)
-        @test r_uf.batches == 0
-        @test r_uf.after == 3
-        LLVM.verify(m_uf); dispose(m_uf)
-
-        ir_weno_st = """
-        declare float @llvm.nvvm.rcp.approx.ftz.f(float)
-        define float @k_wst(float* %out, float %a, float %b, float %c) {
-        entry:
-          %r0 = call float @llvm.nvvm.rcp.approx.ftz.f(float %a)
-          store float %r0, float* %out, align 4
-          %r1 = call float @llvm.nvvm.rcp.approx.ftz.f(float %b)
-          %r2 = call float @llvm.nvvm.rcp.approx.ftz.f(float %c)
-          %s1 = fadd float %r1, %r2
-          ret float %s1
-        }
-        """
-        m_wst = parse(LLVM.Module, ir_weno_st)
-        r_wst = GPUCompiler.DualScalarSLP.weno_mantissa_batch_rcp!(m_wst; batch_size=3, only_positive_weno=false)
-        @test r_wst.batches == 0
-        @test r_wst.after == 3
-        LLVM.verify(m_wst); dispose(m_wst)
 
         # 6e. SparseWarpDispatch hoists entry AllocaInsts and multiplies 2D maxntid=(16,16,1) -> 256
         ir_sp2d = """

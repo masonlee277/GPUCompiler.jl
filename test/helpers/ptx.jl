@@ -14,12 +14,15 @@ struct CompilerParams <: AbstractCompilerParams
     invariant_loads::Any
     streaming_stores::Any
     l2_256b_loads::Any
+    argument_reach::Any
+    small_integers::Any
     CompilerParams(patch::Bool=false, exception_sites::Bool=false,
                    opaque_strings::Bool=false, alias_classes=nothing,
                    invariant_loads=false, streaming_stores=false,
-                   l2_256b_loads=false) =
+                   l2_256b_loads=false, argument_reach=nothing, small_integers=nothing) =
         new(patch, exception_sites, opaque_strings, alias_classes,
-            invariant_loads, streaming_stores, l2_256b_loads)
+            invariant_loads, streaming_stores, l2_256b_loads, argument_reach,
+            small_integers)
 end
 
 PTXCompilerJob = CompilerJob{PTXCompilerTarget,CompilerParams}
@@ -32,6 +35,10 @@ GPUCompiler.kernel_argument_streaming_stores(@nospecialize(job::PTXCompilerJob))
     job.config.params.streaming_stores
 GPUCompiler.kernel_argument_l2_256b_loads(@nospecialize(job::PTXCompilerJob)) =
     job.config.params.l2_256b_loads
+GPUCompiler.kernel_argument_reach(@nospecialize(job::PTXCompilerJob)) =
+    job.config.params.argument_reach
+GPUCompiler.kernel_argument_small_integers(@nospecialize(job::PTXCompilerJob)) =
+    job.config.params.small_integers
 
 # the NVVM back-end needs libNVVM from CUDA 13.5+. jobs target Blackwell (sm_100) by
 # default, for which libNVVM reads current bitcode without `-nvvm-latest`.
@@ -92,7 +99,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     blocks_per_sm=nothing, maxregs=nothing,
                     clustersize=nothing,
                     fastmath=false, ftz=fastmath, prec_div=(fastmath ? 0 : 2),
-                    prec_sqrt=!fastmath, fma_contraction=true, lsr=true,
+                    prec_sqrt=!fastmath, fma_contraction=true, fuse_products=true, lsr=true,
                     shared_recip=:none, system_atomics=true,
                     inline_helpers=false, target_aware_tm=true, llvmgpu_mid_o3=true,
                     math_diet=:none, cold_outline=:none,
@@ -101,20 +108,23 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     patch::Bool=false,
                     exception_sites::Bool=false, opaque_strings::Bool=false,
                     alias_classes=nothing, invariant_loads=false,
-                    streaming_stores=false, l2_256b_loads=false, kwargs...)
+                    streaming_stores=false, l2_256b_loads=false, argument_reach=nothing,
+                    small_integers=nothing,
+                    disable=GPUCompiler.default_disabled(), kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
     target = PTXCompilerTarget(; cap, ptx, feature_set, backend,
                                  minthreads, maxthreads, blocks_per_sm, maxregs,
                                  clustersize,
                                  fastmath, ftz, prec_div, prec_sqrt,
-                                 fma_contraction, lsr, shared_recip, system_atomics,
+                                 fma_contraction, fuse_products, lsr, shared_recip, system_atomics,
                                  inline_helpers, target_aware_tm, llvmgpu_mid_o3,
-                                 math_diet, cold_outline, dual_scalar_slp, sparse_warp,
+                                 math_diet, cold_outline, dual_scalar_slp, sparse_warp, disable,
                                  # `debuginfo` is the reflection keyword (`code_llvm`)
                                  debuginfo=target_debuginfo)
     params = CompilerParams(patch, exception_sites, opaque_strings, alias_classes,
-                            invariant_loads, streaming_stores, l2_256b_loads)
+                            invariant_loads, streaming_stores, l2_256b_loads, argument_reach,
+                            small_integers)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
     CompilerJob(source, config), kwargs
 end

@@ -73,7 +73,9 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     fastmath::Bool = Base.JLOptions().fast_math == 1
     # Decoupled FP32 controls (independent of monolithic fastmath):
     #   ftz:       flush f32 denormals to zero (0.5-ULP IEEE on all normal floats)
-    #   prec_div:  2 = IEEE div.rn.f32, 1 = div.full.f32 (NO .ftz, <=2 ULP), 0 = div.approx
+    #   prec_div:  2 = IEEE div.rn.f32, 1 = div.full.f32 (NO .ftz, <=2 ULP),
+    #              0 = div.approx.f32 (NO .ftz, the same but 0 for divisors above 2^126);
+    #              `fastmath` has divisions of its own
     #   prec_sqrt: true = IEEE sqrt.rn(.ftz).f32, false = sqrt.approx
     ftz::Bool = fastmath
     prec_div::Int = fastmath ? 0 : 2
@@ -84,7 +86,12 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # fused, as on the CPU, so results can match the CPU's bit for bit.
     fma_contraction::Bool = true
 
-    # Per-module LoopStrengthReduce toggle (lsr=false avoids counter-productive Thomas loop unrolling)
+    # are products fused before any optimization (see `fuse_products!`)? if so, the back-end
+    # rounds all other operations explicitly, whatever `fma_contraction` is.
+    fuse_products::Bool = !("F95" in strip.(split(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')))
+
+    # Per-module LoopStrengthReduce toggle (lsr=false avoids counter-productive unrolling
+    # of loops that carry values from one iteration to the next)
     lsr::Bool = true
 
     # Shared-divisor reciprocal CSE pass:
@@ -117,6 +124,9 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # under Windows, or Tegra GPUs before sm_72.
     system_atomics::Bool = true
 
+    # optional optimizations to leave out, see `is_enabled`
+    disable::String = default_disabled()
+
     # deprecated; remove with next major version
     exitable::Union{Nothing,Bool} = nothing
     unreachable::Union{Nothing,Bool} = nothing
@@ -140,6 +150,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.prec_div, h)
     h = hash(target.prec_sqrt, h)
     h = hash(target.fma_contraction, h)
+    h = hash(target.fuse_products, h)
     h = hash(target.lsr, h)
     h = hash(target.shared_recip, h)
     h = hash(target.inline_helpers, h)
@@ -150,6 +161,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.dual_scalar_slp, h)
     h = hash(target.sparse_warp, h)
     h = hash(target.system_atomics, h)
+    h = hash(target.disable, h)
 
     h
 end
@@ -291,8 +303,13 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.dual_scalar_slp && print(io, ", dual_scalar_slp")
     job.config.target.sparse_warp !== :none && print(io, ", sparse_warp=$(job.config.target.sparse_warp)")
     job.config.target.fastmath && print(io, ", fast math enabled")
+    job.config.target.fuse_products || print(io, ", products fused by the back-end")
     job.config.target.fma_contraction || print(io, ", FMA contraction disabled")
+    isempty(job.config.target.disable) || print(io, ", without ", job.config.target.disable)
 end
+
+# may the back-end and `ptxas` choose products to fuse?
+contracts_products(target::PTXCompilerTarget) = target.fma_contraction && !target.fuse_products
 
 const ptx_intrinsics = ("vprintf", "__assertfail", "malloc", "free")
 isintrinsic(@nospecialize(job::CompilerJob{PTXCompilerTarget}), fn::String) =
@@ -303,6 +320,9 @@ isintrinsic(@nospecialize(job::CompilerJob{PTXCompilerTarget}), fn::String) =
 
 function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                         mod::LLVM.Module, entry::LLVM.Function)
+    # before `optimize!` changes operands, and before libdevice is linked
+    job.config.target.fuse_products && fuse_products!(mod)
+
     # tell NVVMReflect whether to flush denormals; this mirrors what Clang does
     # for `-fcuda-flush-denormals-to-zero` and is the only `__nvvm_reflect` key
     # LLVM's NVVMReflectPass honors besides `__CUDA_ARCH`. only emit it on the
@@ -537,10 +557,6 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
         apply_transcendental_diet_pre_opt!(mod, job.config.target.math_diet;
                                            ftz=job.config.target.ftz)
     end
-    # Custom pre-opt IR pass plugins
-    for pass! in ptx_pre_opt_passes(job)
-        pass!(job, mod)
-    end
     # Decoupled FTZ: allow IEEE 0.5-ULP normal-float FTZ (`div.rn.ftz.f32`)
     # independently of monolithic `fastmath` algebraic reassociation.
     if job.config.target.ftz
@@ -628,41 +644,45 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
         lower_grid_constant_pointers!(mod, entry)
     end
 
-    # Stage 4: transcendental diet + shared-divisor recip + div.full (no-ftz) + dual-scalar SLP + custom passes
+    # Stage 4: transcendental diet + shared-divisor recip + approximate divisions + dual-scalar SLP
     if target.math_diet !== :none
         apply_transcendental_diet_post_opt!(mod, target.math_diet; ftz=target.ftz)
     end
     if target.shared_recip !== :none
         shared_divisor_recip!(mod, target.shared_recip)
     end
-    if !target.fastmath && target.prec_div == 1 && target.backend !== :nvvm
-        # Always lower remaining non-afn f32 fdiv to `div.full.f32` (NO `.ftz`!)
-        lower_fdiv_full!(mod, false)
+    if !target.fastmath
+        if target.prec_div == 0 && is_enabled(target, "F54div")
+            lower_fdiv!(mod, "llvm.nvvm.div.approx.f")
+        elseif target.prec_div < 2 && target.backend !== :nvvm      # (libNVVM has an option for it)
+            lower_fdiv!(mod, "llvm.nvvm.div.full")
+        end
     end
     if target.dual_scalar_slp
         DualScalarSLP.merge_twin_predicate_diamonds!(entry)
         DualScalarSLP.dual_scalar_pack!(mod; pack_selects=true, pack_phis=true)
     end
-    for pass! in ptx_finish_ir_passes(job)
-        new_entry = pass!(job, mod, entry)
-        new_entry isa LLVM.Function && (entry = new_entry)
-    end
 
-    # Stage 5: outline cold regions (post-early-exit body / inner SESE regions)
-    if job.config.kernel && !job.config.only_entry && target.cold_outline !== :none
-        apply_cold_region_outliner!(mod, entry; mode=target.cold_outline)
-    end
-
-    # Stage 6: lower proven write-only streaming stores (`STG.E.NA desc[UR4]`) & read-only `L2::256B` loads
-    if job.config.kernel
-        lower_ptx_streaming_mem!(job, mod, entry)
-        if target.sparse_warp !== :none
-            info = SparseWarpDispatch.inject_sparse_warp_prologue!(mod; mode=target.sparse_warp)
-            entry = mod.functions[info.fn_name]
-        end
+    # Stage 5: skip the warps without work
+    if target.sparse_warp !== :none && job.config.kernel
+        info = SparseWarpDispatch.inject_sparse_warp_prologue!(mod; mode=target.sparse_warp)
+        entry = mod.functions[info.fn_name]
     end
 
     return entry
+end
+
+function finish_kernel!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLVM.Module,
+                        entry::LLVM.Function)
+    # move what few threads reach to functions of its own
+    if !job.config.only_entry
+        apply_cold_region_outliner!(mod, entry; mode=job.config.target.cold_outline)
+    end
+
+    # store without filling the cache what the kernel only writes, and load 256 bytes at once from
+    # what it only reads
+    lower_ptx_streaming_mem!(job, mod, entry)
+    return
 end
 
 function _declare_pure_intrinsic!(mod::LLVM.Module, name::String, ft::LLVM.FunctionType)
@@ -678,7 +698,7 @@ function _declare_pure_intrinsic!(mod::LLVM.Module, name::String, ft::LLVM.Funct
     end
 end
 
-## SharedDivisorRecipPass (`0-ULP*` / `<=1-ULP` Branchless Tridiagonal Reciprocal)
+## SharedDivisorRecipPass (`0-ULP*` / `<=1-ULP` Branchless Reciprocal of a Repeated Divisor)
 #
 # Detects same-BB (and SSA-dominated cross-BB) multiple `fdiv float` instructions sharing
 # the exact same divisor `d`.
@@ -745,6 +765,8 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
     @dispose builder=IRBuilder() begin
         for f in mod.functions
             isdeclaration(f) && continue
+            # erased at the end, as divisors that are quotients are looked up by their old value
+            replaced = LLVM.FDivInst[]
             dom_recips = Dict{LLVM.Value, Tuple{LLVM.Value, Union{Nothing,LLVM.Value}}}()
             def_bb_of(v) = v isa LLVM.Instruction ? LLVM.parent(v) : nothing
 
@@ -779,7 +801,7 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                             a = inst.operands[1]
                             q = emit_quotient!(builder, a, r, nd, inst)
                             replace_uses!(inst, q)
-                            erase!(inst)
+                            push!(replaced, inst)
                             n_rewritten += 1
                         end
                         continue
@@ -801,7 +823,8 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                         r, nd = first_div, nothing
                         start_idx = 2
                     else
-                        r, nd = emit_recip!(builder, d, first_div)
+                        # `d` itself may have been replaced, if it is a quotient
+                        r, nd = emit_recip!(builder, first_div.operands[2], first_div)
                         start_idx = 1
                     end
                     n_groups += 1
@@ -813,19 +836,32 @@ function shared_divisor_recip!(mod::LLVM.Module, mode::Symbol)
                         a = inst.operands[1]
                         q = emit_quotient!(builder, a, r, nd, inst)
                         replace_uses!(inst, q)
-                        erase!(inst)
+                        push!(replaced, inst)
                         n_rewritten += 1
                     end
                 end
             end
+            foreach(erase!, replaced)
         end
     end
     return (n_groups=n_groups, n_fdivs_rewritten=n_rewritten)
 end
 
-function lower_fdiv_full!(mod::LLVM.Module, default_ftz::Bool=false)
+# Lower the f32 divisions that are left to an approximate instruction, also where an earlier pass
+# has chosen `div.full`. Always one without `.ftz`: it scales subnormal divisors by 2^24, while
+# `0 / x` with a flushed `x` is NaN behind a check of `x == 0` that doesn't flush.
+#
+# Of a divisor above 2^126, whose reciprocal is subnormal, `div.approx` makes 0, and `div.full`
+# scales that, too. For all others, they give the same bits.
+function lower_fdiv!(mod::LLVM.Module, intrinsic::String)
     f32 = LLVM.FloatType()
     is_f32(T) = T == f32 || (T isa LLVM.VectorType && T.element_type == f32)
+    binary = LLVM.FunctionType(f32, [f32, f32])
+    intr = _declare_pure_intrinsic!(mod, intrinsic, binary)
+    if intrinsic != "llvm.nvvm.div.full" && haskey(mod.functions, "llvm.nvvm.div.full")
+        replace_uses!(mod.functions["llvm.nvvm.div.full"], intr)
+    end
+
     divisions = LLVM.FDivInst[]
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
         inst isa LLVM.FDivInst || continue
@@ -835,11 +871,6 @@ function lower_fdiv_full!(mod::LLVM.Module, default_ftz::Bool=false)
     end
     isempty(divisions) && return false
 
-    binary = LLVM.FunctionType(f32, [f32, f32])
-    # ALWAYS emit `llvm.nvvm.div.full` (WITHOUT `.ftz`!): pairing non-FTZ `setp.eq.f32`
-    # with `div.full.ftz.f32` produces `0/0 = NaN` on subnormals (`safe_divide(1f-42, 1f-42)`).
-    # `div.full.f32` scales subnormals by 2^24 with 0 extra regs, 0 FCHK, 0 BRA, and 0 NaN.
-    intr = _declare_pure_intrinsic!(mod, "llvm.nvvm.div.full", binary)
     @dispose builder=IRBuilder() begin
         for inst in divisions
             lhs, rhs = inst.operands
@@ -1872,6 +1903,7 @@ end
 
 const LLVMGPU_LIB_PATH = Ref{String}("")
 const LLVMGPU_HANDLE = Ref{Ptr{Cvoid}}(C_NULL)
+const LLVMGPU_CONTRACTS_PRODUCTS = Ref(true)    # the library takes this once, for all kernels
 const LLVMGPU_LOCK = ReentrantLock()
 const LLVMGPU_CL_INITIALIZED = Ref{Bool}(false)
 
@@ -1912,7 +1944,8 @@ function _find_llvmgpu_path()::Union{Nothing,String}
     return nothing
 end
 
-function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path())
+function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path();
+                         contracts_products::Bool=true)
     h = LLVMGPU_HANDLE[]
     h != C_NULL && return h
     Base.@lock LLVMGPU_LOCK begin
@@ -1928,7 +1961,7 @@ function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path())
         # Disable legacy CodeGen LSR once on this RTLD_LOCAL library handle so
         # `LLVMTargetMachineEmitToMemoryBuffer` never forces LSR globally; per-module
         # `PassBuilder` (`LLVMRunPasses`) then controls `loop-reduce` strictly per job!
-        argv = String["llvmgpu", "-nvptx-fma-level=2", "-disable-lsr"]
+        argv = String["llvmgpu", "-nvptx-fma-level=$(contracts_products ? 2 : 0)", "-disable-lsr"]
         cargs = [Base.unsafe_convert(Cstring, s) for s in argv]
         err_ref = Ref{Cstring}(C_NULL)
         fn = Libdl.dlsym(h, :LLVMParseCommandLineOptionsWithError; throw_error=false)
@@ -1945,6 +1978,7 @@ function _ensure_llvmgpu(path::Union{Nothing,String}=_find_llvmgpu_path())
             end
         end
         LLVMGPU_CL_INITIALIZED[] = true
+        LLVMGPU_CONTRACTS_PRODUCTS[] = contracts_products
         LLVMGPU_HANDLE[] = h
         return h
     end
@@ -2062,6 +2096,7 @@ end
 @unlocked function mcgen(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
                          mod::LLVM.Module, format=LLVM.CodeGenFileType.Assembly)
     target = job.config.target
+    target.fuse_products && forbid_contraction!(mod)
     if target.backend === :nvvm
         if format == LLVM.CodeGenFileType.Object
             return nvvm_codegen(job, mod; lto=true)
@@ -2073,12 +2108,13 @@ end
                  object code (LTO-IR) requires the NVVM back-end (`backend=:nvvm`).""")
     end
     if target.backend === :llvmgpu
-        if !target.fma_contraction
-            @debug "libLLVMGPU back-end does not support per-job `fma_contraction=false`; falling back to :nvptx back-end."
-        elseif _find_llvmgpu_path() !== nothing
-            return llvmgpu_codegen(job, mod)
-        else
+        if _find_llvmgpu_path() === nothing
             @warn "libLLVMGPU shared library not found (set ENV[\"GPUCOMPILER_LIBLLVMGPU_PATH\"] or load LLVMGPU_jll); falling back to :nvptx back-end." maxlog=1
+        else
+            contracts = contracts_products(target)
+            _ensure_llvmgpu(; contracts_products=contracts)
+            LLVMGPU_CONTRACTS_PRODUCTS[] == contracts && return llvmgpu_codegen(job, mod)
+            @warn "libLLVMGPU was loaded for kernels that $(contracts ? "don't " : "")let the back-end fuse products, so the :nvptx back-end compiles this one: $(job.source)"
         end
     end
 
@@ -2096,7 +2132,7 @@ end
         options = Ref(NVPTXCompileOptions(Base.unsafe_convert(Cstring, cpu),
                                           target.ptx.major, target.ptx.minor,
                                           Int === Int64, #=opt_level=# 2,
-                                          target.fma_contraction, #=verbose=# true))
+                                          contracts_products(target), #=verbose=# true))
         external_compile(backend, bitcode(mod), options,
                          "Failed to compile to PTX with the NVPTX back-end")
     end
@@ -2141,7 +2177,7 @@ function nvvm_options(@nospecialize(job::CompilerJob{PTXCompilerTarget}))
         push!(options, target.prec_div <= 1 ? "-prec-div=0" : "-prec-div=1")
         push!(options, target.prec_sqrt ? "-prec-sqrt=1" : "-prec-sqrt=0")
     end
-    target.fma_contraction || push!(options, "-fma=0")
+    contracts_products(target) || push!(options, "-fma=0")
 
     # the debug info itself comes from the module's metadata (see `llvm_debug_info`), so
     # these flags only mirror what `nvcc -lineinfo` and `nvcc -G` pass to libNVVM's `cicc`.
@@ -2208,7 +2244,7 @@ end
 # path), keeping their operands live across both paths, and raise register use enough that
 # launches of large blocks that work with NVPTX fail.
 function optimize_nvvm!(mod::LLVM.Module, target::PTXCompilerTarget=PTXCompilerTarget(cap=v"7.0"))
-    # Selective LSR: skip on loop-carried vertical tridiagonal sweeps (`lsr=false`)
+    # Selective LSR: skip on loops that carry values between iterations (`lsr=false`)
     target.lsr || return mod
     @dispose pb=PassBuilder() begin
         add!(pb, FunctionPassManager()) do fpm

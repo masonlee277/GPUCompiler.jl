@@ -597,6 +597,7 @@ end
     end
 
     exception_sites = ExceptionSite[]
+    passes = Pair{String,String}[]
     @tracepoint "IR post-processing" begin
         # mark the kernel entry-point functions (optimization may need it)
         if job.config.kernel
@@ -705,6 +706,12 @@ end
                 merge_exception_sites!(job, ir)
                 exception_sites = take_exception_sites!(ir)
             end
+
+            passes = run_passes!(job, ir, entry)
+            for (job′, fn′) in entrypoints
+                job′.config.kernel || continue
+                finish_kernel!(job′, ir, job′ === job ? entry : ir.functions[fn′])
+            end
         end
 
         # replace non-entry function definitions with a declaration
@@ -755,9 +762,9 @@ end
         with_sites = job.config.toplevel && uses_exception_sites(job)
     end
     if with_sites
-        return ir, (; entry, compiled, relocations, exception_sites, param_spill)
+        return ir, (; entry, compiled, relocations, exception_sites, param_spill, passes)
     end
-    return ir, (; entry, compiled, relocations, param_spill)
+    return ir, (; entry, compiled, relocations, param_spill, passes)
 end
 
 # Compatibility for back-ends that resolve relocations during `emit_llvm`.

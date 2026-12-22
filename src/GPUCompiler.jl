@@ -62,10 +62,13 @@ include("mangling.jl")
 
 # compiler interface and implementations
 include("interface.jl")
+include("switches.jl")
+include("passes.jl")
 include("relocation.jl")
 include("atomics.jl")
 include("error.jl")
 include("native.jl")
+include("fused_products.jl")
 include("ptx.jl")
 include("p3_passes.jl")
 include("dual_scalar_slp.jl")
