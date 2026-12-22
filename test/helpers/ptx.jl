@@ -104,7 +104,6 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     inline_helpers=false, target_aware_tm=true, llvmgpu_mid_o3=true,
                     math_diet=:none, cold_outline=:none,
                     dual_scalar_slp=false, sparse_warp=:none,
-                    disable=GPUCompiler.default_disabled(),
                     target_debuginfo::Bool=false,
                     patch::Bool=false,
                     exception_sites::Bool=false, opaque_strings::Bool=false,
