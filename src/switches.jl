@@ -5,7 +5,14 @@
 # created, and can be overridden with the `disable` keyword of the target. (Set it before Julia
 # starts: launching a kernel again doesn't create a new target.)
 
-default_disabled() = get(ENV, "AEOLUS_INFRA_DISABLE", "")
+# These are only on if AEOLUS_INFRA_ENABLE lists them: pairs of Float32 operations (F19P), which
+# aren't known to keep the bits of every result yet
+const OFF_BY_DEFAULT = ("F19P",)
+
+function default_disabled()
+    ids(name) = filter(!isempty, strip.(split(get(ENV, name, ""), ',')))
+    return join([ids("AEOLUS_INFRA_DISABLE"); setdiff(OFF_BY_DEFAULT, ids("AEOLUS_INFRA_ENABLE"))], ',')
+end
 
 # (targets without a `disable` field have nothing to leave out)
 is_enabled(target::AbstractCompilerTarget, id::String) =

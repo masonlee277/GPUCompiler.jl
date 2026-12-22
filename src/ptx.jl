@@ -577,7 +577,8 @@ demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F19")
 
 # (the pass has to know which products the back-end fuses, and does only for this one)
 pairs_operations(target::PTXCompilerTarget) =
-    is_enabled(target, "F19") && target.backend === :nvptx && target.cap >= v"10.0" && target.ptx >= v"8.6"
+    is_enabled(target, "F19") && is_enabled(target, "F19P") && target.backend === :nvptx &&
+    target.cap >= v"10.0" && target.ptx >= v"8.6"
 
 copy_assembly(::PTXCompilerTarget, width::Int) =
     width == 64 ? ("mov.b64 \$0, \$1;", "=l,l") : ("mov.b32 \$0, \$1;", "=r,r")
