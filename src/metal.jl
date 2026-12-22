@@ -370,9 +370,9 @@ end
 # `!alias.scope`/`!noalias` against `jnoalias_stack`) that holds only until the LLVM inliner runs
 # (JuliaLang/julia#44285). Inlining such a load onto a caller stack slot makes the metadata false,
 # letting GVN fold the load to `undef` (for example turning a bounds check into an unconditional
-# throw). `LateLowerGCPass`'s `CleanupIR` defuses this before we inline: it strips `!invariant.load`
-# and downgrades `jtbaa_const` to mutable TBAA. The scoped `!noalias` survives, but the inliner
-# clones alias scopes per instance, so the result stays correct.
+# throw). `StripReferenceArgumentMetadataPass` removes it from functions that can be inlined, and
+# `LateLowerGCPass`'s `CleanupIR` strips `!invariant.load` and downgrades `jtbaa_const` to mutable TBAA
+# in the kernels.
 function optimize_module!(@nospecialize(job::CompilerJob{MetalCompilerTarget}),
                           mod::LLVM.Module)
     @dispose pb=PassBuilder() begin
