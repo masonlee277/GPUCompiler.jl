@@ -49,7 +49,7 @@
           sprint(io -> PTX.code_llvm(io, mod.stencil, pointers; kernel=true, raw=true, cap=v"9.0", ptx=v"8.0"))
 
     # neither are they if the pass is disabled
-    @test code(mod.stencil, pointers; bits=33, disable="F57, F56") ==
+    @test code(mod.stencil, pointers; bits=33, disable="F19, F56") ==
           code(mod.stencil, pointers; bits=36, disable="F56")
 
     # Turing adds a byte offset in the load or store, which has to be signed below 2 GiB, as the

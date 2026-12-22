@@ -33,11 +33,6 @@ end
 
 is_wide_integer(v::Value) = v.value_type isa LLVM.IntegerType && v.value_type.width == 64
 
-function intrinsic_name(inst::LLVM.Instruction)
-    inst isa LLVM.CallInst && inst.called_operand isa LLVM.Function || return ""
-    return inst.called_operand.name
-end
-
 const MINMAX = ("llvm.smin.i64" => LLVM.IntPredicate.SLT, "llvm.smax.i64" => LLVM.IntPredicate.SGT,
                 "llvm.umin.i64" => LLVM.IntPredicate.ULT, "llvm.umax.i64" => LLVM.IntPredicate.UGT)
 is_minmax(inst) = any(((name, _),) -> name == intrinsic_name(inst), MINMAX)
