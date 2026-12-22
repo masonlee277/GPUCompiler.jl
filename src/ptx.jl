@@ -329,9 +329,6 @@ function finish_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}),
     end
 
     if job.config.kernel
-        # constants live in the constant address space
-        is_enabled(job.config.target, "F18") && fold_constant_arguments!(job, mod, entry; addrspace=4)
-
         # mark `CGridConstant{T}` parameters as `byval align(64) readonly "nvvm.grid_constant"`
         # before `lower_byval` copies aggregates to stack. `grid_constant_pointer(x)` calls are
         # lowered later in `finish_ir!` after `RemoveJuliaAddrspacesPass` removes `addrspace(11)`.
