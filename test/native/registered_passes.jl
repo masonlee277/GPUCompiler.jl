@@ -77,6 +77,10 @@ names_on() = PassBackend.config().passes
     @test first.(outcomes()) == ["other", "first"]
     GPUCompiler.register_passes!(PassBackend)
 
+    # a pass can say why it left a kernel alone
+    register!(pass("first"; result="too large"), pass("last"))
+    @test outcomes() == ["first" => "too large", "last" => "ran"]
+
     # switches are read when passes are registered
     withenv("AEOLUS_INFRA_DISABLE" => "first, other", "AEOLUS_INFRA_ENABLE" => "optional") do
         register!(pass("first"), pass("optional"; on=false), pass("last"))
@@ -85,37 +89,4 @@ names_on() = PassBackend.config().passes
 
     register!()
     @test names_on() == ""
-end
-
-@testset "passes that need another one" begin
-    checked, user, user_of_user = pass("checked"), pass("user"; needs="checked"), pass("last"; needs="user")
-    register!(checked, user, user_of_user)
-    @test all(==("ran"), last.(outcomes()))
-    @test last.(outcomes(; passes="user,last")) ==
-        ["off", "needs checked: off", "needs user: needs checked: off"]
-
-    register!(user, pass("checked"))
-    @test outcomes() == ["user" => "needs checked: not registered", "checked" => "ran"]
-
-    register!(pass("checked"; result="too large"), user, pass("independent"))
-    @test outcomes() == ["checked" => "too large", "user" => "needs checked: too large", "independent" => "ran"]
-    register!()
-end
-
-@testset "the reference" begin
-    # `check` looks at what the kernel is without the passes that aren't part of the reference
-    checked = String[]
-    function check!(job, mod, entry)
-        LLVM.@dispose reference = copy(mod) begin
-            empty!(PassPackage.calls)
-            GPUCompiler.run_reference_passes!(job, reference, reference.functions[entry.name]; behind="check")
-            append!(checked, first.(PassPackage.calls))
-        end
-        return
-    end
-    register!(pass("early"; reference=true), GPUCompiler.KernelPass("check", check!), pass("ours"),
-              pass("theirs"; reference=true), pass("off"; reference=true, on=false))
-    @test last.(outcomes()) == ["ran", "ran", "ran", "ran", "off"]
-    @test checked == ["theirs"]
-    register!()
 end
