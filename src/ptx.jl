@@ -117,6 +117,9 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     # under Windows, or Tegra GPUs before sm_72.
     system_atomics::Bool = true
 
+    # optional optimizations to leave out, see `is_enabled`
+    disable::String = default_disabled()
+
     # deprecated; remove with next major version
     exitable::Union{Nothing,Bool} = nothing
     unreachable::Union{Nothing,Bool} = nothing
@@ -150,6 +153,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.dual_scalar_slp, h)
     h = hash(target.sparse_warp, h)
     h = hash(target.system_atomics, h)
+    h = hash(target.disable, h)
 
     h
 end
@@ -292,6 +296,7 @@ function Base.show(io::IO, @nospecialize(job::CompilerJob{PTXCompilerTarget}))
     job.config.target.sparse_warp !== :none && print(io, ", sparse_warp=$(job.config.target.sparse_warp)")
     job.config.target.fastmath && print(io, ", fast math enabled")
     job.config.target.fma_contraction || print(io, ", FMA contraction disabled")
+    isempty(job.config.target.disable) || print(io, ", without ", job.config.target.disable)
 end
 
 const ptx_intrinsics = ("vprintf", "__assertfail", "malloc", "free")

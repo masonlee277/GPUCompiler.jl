@@ -62,6 +62,7 @@ include("mangling.jl")
 
 # compiler interface and implementations
 include("interface.jl")
+include("switches.jl")
 include("relocation.jl")
 include("atomics.jl")
 include("error.jl")
