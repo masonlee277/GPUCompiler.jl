@@ -749,8 +749,9 @@ kernel_argument_reach(@nospecialize(job::CompilerJob)) = nothing
 kernel_argument_small_integers(@nospecialize(job::CompilerJob)) = nothing
 
 # The machine code that the assembler of the back-end makes of `asm`, as text, or `nothing` if there
-# is no assembler. Passes can compare that of two versions of a kernel. (It is called while a kernel
-# is compiled, but without the lock of the compiler.)
+# is no assembler. In front of the instructions that belong to a line of `asm` is a comment,
+# `//## File "...", line 1`. (It is called while a kernel is compiled, but without the lock of the
+# compiler.)
 machine_code(@nospecialize(job::CompilerJob), asm::String) = nothing
 
 # Does the target need to pass kernel arguments by value?
