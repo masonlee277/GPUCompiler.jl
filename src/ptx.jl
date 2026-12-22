@@ -565,6 +565,10 @@ end
 offset_addressing(target::PTXCompilerTarget) = is_enabled(target, "F56") ?
     OffsetAddressing(; register_offset=target.cap < v"8", max_immediate=2^23) : nothing
 
+reuses_loop_values(target::PTXCompilerTarget) = is_enabled(target, "F73")
+
+contracts_products(target::PTXCompilerTarget) = target.fma_contraction
+
 demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F19")
 
 copy_assembly(::PTXCompilerTarget, width::Int) =

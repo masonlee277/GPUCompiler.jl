@@ -90,6 +90,8 @@ offset_addressing(target::GCNCompilerTarget) = is_enabled(target, "F56") ?
     OffsetAddressing(; register_offset=true, wide_offset=false,
                        max_immediate=startswith(target.dev_isa, "gfx10") ? 2^11 : 2^12) : nothing
 
+reuses_loop_values(target::GCNCompilerTarget) = is_enabled(target, "F73")
+
 demotes_integers(target::GCNCompilerTarget) = is_enabled(target, "F19")
 
 function finish_module!(@nospecialize(job::CompilerJob{GCNCompilerTarget}),
