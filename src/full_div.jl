@@ -10,7 +10,7 @@
 # Divisions of a block that one check can cover, and the instructions between them that use a
 # quotient. Those run before the check, so with a wrong quotient if it fails.
 struct DivisionSegment
-    divisions::Vector{LLVM.FDivInst}
+    divisions::Vector{LLVM.Instruction}
     repeated::Vector{LLVM.Instruction}          # the divisions and what depends on them, in order
 end
 
@@ -18,8 +18,8 @@ end
     skip_division_scaling!(f::LLVM.Function)
 
 Replace the divisions of a block by products with `rcp.approx.ftz`, followed by one check that no
-divisor is subnormal, or finite and above 2^126. Return the number of divisions replaced. They must
-be ones that the back-end lowers to `div.full.f32`.
+divisor is subnormal, or finite and above 2^126. Return the number of divisions replaced. These are
+calls of `llvm.nvvm.div.full`, and `fdiv` instructions, which the back-end must lower to the same.
 """
 function skip_division_scaling!(f::LLVM.Function)
     # `div.full.ftz` has a cheaper scaling, with other results
@@ -30,6 +30,10 @@ function skip_division_scaling!(f::LLVM.Function)
     end
     return sum(segment -> length(segment.divisions), segments; init=0)
 end
+
+is_full_division(inst::LLVM.Instruction) = is_exact_division(inst) ||
+    inst isa LLVM.CallInst && inst.called_operand isa LLVM.Function &&
+    inst.called_operand.name == "llvm.nvvm.div.full"
 
 # can the instruction run with any operands, and run twice? A wrong index could make a load fail.
 can_repeat(inst::LLVM.Instruction) =
@@ -43,7 +47,7 @@ function division_segments(bb::LLVM.BasicBlock)
     for inst in bb.instructions
         inst == LLVM.terminator(bb) && break
         segment = last(segments)
-        if is_exact_division(inst)
+        if is_full_division(inst)
             append!(segment.repeated, pending); empty!(pending)
             push!(segment.divisions, inst); push!(segment.repeated, inst)
             push!(uses, inst)
@@ -80,7 +84,7 @@ function emit_segment!(builder::IRBuilder, segment::DivisionSegment)
     reciprocals = Dict{LLVM.Value,LLVM.Value}()
     checks = LLVM.Value[]
     for inst in segment.divisions
-        a, b = inst.operands                    # quotients of the segment are replaced already
+        a, b = inst.operands[1], inst.operands[2]       # with the quotients replaced already
         position!(builder, LLVM.before(inst))
         if !haskey(reciprocals, b)
             r = reciprocals[b] = call!(builder, rcp_type(), rcp, LLVM.Value[b])

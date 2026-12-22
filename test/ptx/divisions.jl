@@ -115,6 +115,18 @@ end
     @test occurrences(r"= fdiv ", ir) == 3
     @test occurrences(r"= phi float", ir) == 2
 
+    # the same for divisions that were lowered already
+    n, ir = skip("""
+        define float @f(float %a, float %b, float %d) {
+          %x = call float @llvm.nvvm.div.full(float %a, float %d)
+          %y = call float @llvm.nvvm.div.full(float %b, float %x)
+          ret float %y
+        }
+        declare float @llvm.nvvm.div.full(float, float) memory(none)""")
+    @test n == 2
+    @test occurrences(r"= call float @llvm.nvvm.div.full", ir) == 2
+    @test occurrences(r"= phi float", ir) == 1
+
     # what comes between two divisions is repeated too, if it uses a quotient
     chain(between) = """
         define float @f(float* %p, float %a, float %d) {
