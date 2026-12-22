@@ -85,6 +85,7 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
         reuse_loop_values!(job, mod, entry)
         narrow_argument_offsets!(job, mod, entry)
         demote_integers!(job, mod, entry)
+        group_loads!(job, mod)
         run!(DeadArgumentEliminationPass(), mod, tm)
         if job.config.target isa PTXCompilerTarget && job.config.target.inline_helpers
             # Clean up dead relocation loads left behind when DAE strips unused

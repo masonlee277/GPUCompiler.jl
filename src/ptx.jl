@@ -567,6 +567,9 @@ offset_addressing(target::PTXCompilerTarget) = is_enabled(target, "F56") ?
 
 reuses_loop_values(target::PTXCompilerTarget) = is_enabled(target, "F73")
 
+groups_loads(target::PTXCompilerTarget) = is_enabled(target, "F93")
+limits_registers(target::PTXCompilerTarget) = target.maxregs !== nothing
+
 contracts_products(target::PTXCompilerTarget) = target.fma_contraction
 
 without_block_size(target::PTXCompilerTarget) =
