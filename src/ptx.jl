@@ -575,6 +575,10 @@ without_block_size(target::PTXCompilerTarget) =
 
 demotes_integers(target::PTXCompilerTarget) = is_enabled(target, "F19")
 
+# (the pass has to know which products the back-end fuses, and does only for this one)
+pairs_operations(target::PTXCompilerTarget) =
+    is_enabled(target, "F19") && target.backend === :nvptx && target.cap >= v"10.0" && target.ptx >= v"8.6"
+
 copy_assembly(::PTXCompilerTarget, width::Int) =
     width == 64 ? ("mov.b64 \$0, \$1;", "=l,l") : ("mov.b32 \$0, \$1;", "=r,r")
 
@@ -671,6 +675,7 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
         new_entry = pass!(job, mod, entry)
         new_entry isa LLVM.Function && (entry = new_entry)
     end
+    pair_operations!(job, mod)
 
     # Stage 5: outline cold regions (post-early-exit body / inner SESE regions)
     if job.config.kernel && !job.config.only_entry && target.cold_outline !== :none
