@@ -1,8 +1,8 @@
-# Range analysis of `float` values, and the simplifications it proves
+# Range analysis of `float` values
 #
-# Physical code guards against values that cannot occur: a power checks for a negative base,
-# a division rescales a subnormal divisor. LLVM drops such a guard only if a single known bit
-# decides it. This analysis follows intervals through arithmetic, branches and loops instead.
+# A division checks for operands that cannot occur, for example a subnormal divisor. LLVM knows
+# single bits of a value at most. This analysis follows intervals through arithmetic, branches
+# and loops instead, so that passes can leave out such checks (see `exact_div.jl`).
 #
 # The bounds hold for the value the device computes, however it evaluates the IR:
 #  - each bound is rounded outwards from the exact result, so it also holds if the back-end
@@ -49,7 +49,6 @@ fp_constant(x::Float32) = isnan(x) ? FPRange(Inf32, -Inf32, Inf32, true, false) 
 
 has_number(r::FPRange) = r.lo <= r.hi
 has_zero(r::FPRange) = has_number(r) && r.absmin == 0
-is_finite(r::FPRange) = !r.nan && -Inf32 < r.lo && r.hi < Inf32
 largest_magnitude(r::FPRange) = has_number(r) ? max(abs(r.lo), abs(r.hi)) : 0f0
 
 function Base.in(x::Float32, r::FPRange)
@@ -258,7 +257,6 @@ end
 ## comparisons
 
 const RP = LLVM.RealPredicate
-const IP = LLVM.IntPredicate
 
 const ORDERED_PREDICATES = (RP.OEQ, RP.OGT, RP.OGE, RP.OLT, RP.OLE, RP.ONE, RP.ORD)
 
@@ -268,48 +266,6 @@ inverse_predicate(p::RP.T) =
     p == RP.OLE ? RP.UGT : p == RP.UGT ? RP.OLE : p == RP.ONE ? RP.UEQ : p == RP.UEQ ? RP.ONE :
     p == RP.ORD ? RP.UNO : p == RP.UNO ? RP.ORD :
     p == RP.True ? RP.False : RP.True
-
-# the outcome of a comparison between numbers, or `nothing` if it depends on the values
-function decide_numbers(p::RP.T, a::FPRange, b::FPRange)
-    if p in (RP.ORD, RP.UNO)
-        return p == RP.ORD
-    elseif p in (RP.OLT, RP.ULT)
-        a.hi < b.lo && return true
-        a.lo >= b.hi && return false
-    elseif p in (RP.OLE, RP.ULE)
-        a.hi <= b.lo && return true
-        a.lo > b.hi && return false
-    elseif p in (RP.OGT, RP.UGT)
-        return decide_numbers(RP.OLT, b, a)
-    elseif p in (RP.OGE, RP.UGE)
-        return decide_numbers(RP.OLE, b, a)
-    else
-        equal = p in (RP.OEQ, RP.UEQ)
-        a.lo == a.hi == b.lo == b.hi && return equal
-        apart = a.hi < b.lo || b.hi < a.lo || a.absmin > largest_magnitude(b) ||
-                b.absmin > largest_magnitude(a)
-        apart && return !equal
-    end
-    return nothing
-end
-
-"""
-    decide(predicate, a::FPRange, b::FPRange)
-
-Return the result that comparing any value in `a` with any value in `b` has, or `nothing` if it
-is not always the same.
-"""
-function decide(p::RP.T, a::FPRange, b::FPRange)
-    p == RP.True && return true
-    p == RP.False && return false
-    unordered = !(p in ORDERED_PREDICATES)      # the result if an operand is NaN
-    numbers = has_number(a) && has_number(b)
-    may_nan = a.nan | b.nan
-    numbers || return may_nan ? unordered : nothing
-    result = decide_numbers(p, a, b)
-    may_nan && result !== unordered && return nothing
-    return result
-end
 
 """
     refine(r::FPRange, predicate, other::FPRange; ftz=false)
@@ -707,257 +663,3 @@ function blocks_in_reverse_postorder(f::LLVM.Function)
     end
     return reverse!(order)
 end
-
-
-## integer views of a float
-
-"""
-    bits_range(a::FPRangeAnalysis, v::LLVM.Value, bb::LLVM.BasicBlock)
-
-Return the smallest and largest unsigned value of an `i32` computed from the bits of a float, or
-`nothing`. The bits of numbers that are not negative are in the same order as the numbers.
-"""
-function bits_range(a::FPRangeAnalysis, v::LLVM.Value, bb::LLVM.BasicBlock, depth::Int=0)
-    (depth > 4 || v.value_type != LLVM.Int32Type()) && return nothing
-    if v isa LLVM.ConstantInt
-        c = convert(UInt32, v)
-        return (c, c)
-    elseif v isa LLVM.BitCastInst && is_f32(v.operands[1])
-        r = range_at(a, v.operands[1], bb)
-        (has_number(r) && r.lo >= 0 && !r.negzero && !r.nan) || return nothing
-        return (reinterpret(UInt32, r.lo + 0f0), reinterpret(UInt32, r.hi + 0f0))
-    elseif v isa LLVM.LShrInst || v isa LLVM.AndInst
-        c = v.operands[2]
-        c isa LLVM.ConstantInt || return nothing
-        r = bits_range(a, v.operands[1], bb, depth + 1)
-        r === nothing && return nothing
-        n = convert(UInt32, c)
-        v isa LLVM.LShrInst && return n < 32 ? (r[1] >> n, r[2] >> n) : nothing
-        # keeping all bits from some position up keeps the order
-        count_ones(~(n | 0x80000000) + 0x1) <= 1 && r[2] < 0x80000000 && return (r[1] & n, r[2] & n)
-        return (0x00000000, n)
-    end
-    return nothing
-end
-
-function decide_bits(a::FPRangeAnalysis, cmp::LLVM.ICmpInst, bb::LLVM.BasicBlock)
-    x, y = cmp.operands
-    (x isa LLVM.ConstantInt && y isa LLVM.ConstantInt) && return nothing
-    rx = bits_range(a, x, bb)
-    rx === nothing && return nothing
-    ry = bits_range(a, y, bb)
-    ry === nothing && return nothing
-    p = cmp.predicate
-    if LLVM.is_signed_predicate(p)
-        # signed and unsigned order agree while the sign bit is constant
-        (rx[1] ⊻ rx[2] | ry[1] ⊻ ry[2]) & 0x80000000 == 0 || return nothing
-        rx, ry = map(b -> b ⊻ 0x80000000, rx), map(b -> b ⊻ 0x80000000, ry)
-    end
-    if p in (IP.EQ, IP.NE)
-        rx[1] == rx[2] == ry[1] == ry[2] && return p == IP.EQ
-        (rx[2] < ry[1] || ry[2] < rx[1]) && return p == IP.NE
-    elseif p in (IP.ULT, IP.SLT)
-        rx[2] < ry[1] && return true
-        rx[1] >= ry[2] && return false
-    elseif p in (IP.ULE, IP.SLE)
-        rx[2] <= ry[1] && return true
-        rx[1] > ry[2] && return false
-    elseif p in (IP.UGT, IP.SGT)
-        rx[1] > ry[2] && return true
-        rx[2] <= ry[1] && return false
-    elseif p in (IP.UGE, IP.SGE)
-        rx[1] >= ry[2] && return true
-        rx[2] < ry[1] && return false
-    end
-    return nothing
-end
-
-
-## simplification
-
-"""
-    fold_ranges!(f::LLVM.Function, domtree; ftz, exact=true)
-
-Remove comparisons, `min`, `max` and `abs` that have no effect for any value their operands can
-have, and return how many. No result changes, not even in the sign of a zero. With `exact`, a
-guard also stays if it separates a product from a sum, as the back-end would otherwise fuse
-these, which rounds differently.
-"""
-function fold_ranges!(f::LLVM.Function, domtree::LLVM.DomTree; exact::Bool=true, kwargs...)
-    a = analyze_ranges(f, domtree; kwargs...)
-    replacements = Dict{LLVM.Value,LLVM.Value}()
-    for bb in f.blocks
-        LLVM.isreachable(domtree, bb) || continue
-        for inst in bb.instructions
-            new = simplified(a, inst, bb)
-            new === nothing || (replacements[inst] = new)
-        end
-    end
-    exact && keep_separations!(replacements, f)
-    for (inst, new) in replacements
-        # the operand that remains can be replaced too
-        while haskey(replacements, new)
-            new = replacements[new]
-        end
-        replace_uses!(inst, new)
-    end
-    foreach(erase!, keys(replacements))
-    return length(replacements)
-end
-
-function simplified(a::FPRangeAnalysis, inst::LLVM.Instruction, bb::LLVM.BasicBlock)
-    if inst isa LLVM.FCmpInst && is_f32(inst.operands[1])
-        x, y = (flushed(range_at(a, v, bb), a.ftz) for v in inst.operands)
-        result = decide(inst.predicate, x, y)
-        return result === nothing ? nothing : ConstantInt(LLVM.Int1Type(), result)
-    elseif inst isa LLVM.ICmpInst
-        result = decide_bits(a, inst, bb)
-        return result === nothing ? nothing : ConstantInt(LLVM.Int1Type(), result)
-    elseif inst isa LLVM.CallInst && is_f32(inst)
-        operation = math_function(inst)
-        # flushing a subnormal operand is an effect too
-        ftz = a.ftz || (operation !== nothing && always_flushes(inst))
-        intact(r) = !ftz || r.absmin >= floatmin(Float32) || r.lo == 0 == r.hi
-        if operation === :fabs
-            x = range_at(a, inst.operands[1], bb)
-            unchanged = has_number(x) && x.lo >= 0 && !x.negzero && !x.nan && intact(x)
-            return unchanged ? inst.operands[1] : nothing
-        elseif operation in (:maximum, :maxnum, :minimum, :minnum)
-            x, y = range_at(a, inst.operands[1], bb), range_at(a, inst.operands[2], bb)
-            (x.nan || y.nan || !has_number(x) || !has_number(y)) && return nothing
-            smaller = operation in (:minimum, :minnum)
-            wins(p, q) = intact(p) && (smaller ? p.hi < q.lo : p.lo > q.hi)
-            # equal values are only interchangeable if neither is a zero with another sign
-            ties(p, q) = intact(p) && p.lo >= 0 && q.lo >= 0 && !p.negzero && !q.negzero &&
-                         (smaller ? p.hi <= q.lo : p.lo >= q.hi)
-            (wins(x, y) || ties(x, y)) && return inst.operands[1]
-            (wins(y, x) || ties(y, x)) && return inst.operands[2]
-        end
-    end
-    return nothing
-end
-
-# drop the replacements after which a sum would directly use a product that it did not before
-function keep_separations!(replacements::Dict{LLVM.Value,LLVM.Value}, f::LLVM.Function)
-    while !isempty(replacements)
-        edges, folded = remaining_edges(f, replacements)
-        causes = Set{LLVM.Value}()
-        for bb in f.blocks, inst in bb.instructions
-            (inst isa LLVM.FAddInst || inst isa LLVM.FSubInst) && is_f32(inst) || continue
-            for x in inst.operands
-                is_product_or_negative(x) && continue
-                used = Set{LLVM.Value}()
-                becomes = without_replaced(x, replacements, edges, folded, used)
-                becomes isa LLVM.FMulInst && union!(causes, used)
-            end
-        end
-        isempty(causes) && return
-        foreach(c -> delete!(replacements, c), causes)
-    end
-    return
-end
-
-# the value `v` has once the replacements are made and dead branches are gone, up to its sign.
-# `used` collects the replacements responsible for that.
-function without_replaced(v::LLVM.Value, replacements, edges, folded, used)
-    for _ in 1:32
-        if v isa LLVM.FNegInst
-            v = v.operands[1]
-        elseif haskey(replacements, v)
-            push!(used, v)
-            v = replacements[v]
-        elseif v isa LLVM.SelectInst
-            outcome = known_outcome(v.operands[1], replacements, used)
-            outcome === nothing && return v
-            v = v.operands[outcome ? 2 : 3]
-        elseif v isa LLVM.PHIInst && !isempty(folded)
-            bb = LLVM.parent(v)
-            incoming = unique(x for (x, from) in v.incoming if (from, bb) in edges && x != v)
-            length(incoming) == 1 || return v
-            union!(used, folded)
-            v = only(incoming)
-        else
-            return v
-        end
-    end
-    return v
-end
-
-# the value of a condition if the replacements decide it
-function known_outcome(cond::LLVM.Value, replacements, used, depth::Int=0)
-    if haskey(replacements, cond)
-        push!(used, cond)
-        cond = replacements[cond]
-    end
-    cond isa LLVM.ConstantInt && return convert(Bool, cond)
-    depth > 6 && return nothing
-    recurse(c) = known_outcome(c, replacements, used, depth + 1)
-    if cond isa LLVM.AndInst || cond isa LLVM.OrInst
-        x, y = map(recurse, collect(cond.operands))
-        absorbing = cond isa LLVM.OrInst
-        (x === absorbing || y === absorbing) && return absorbing
-        return x === nothing || y === nothing ? nothing : !absorbing
-    elseif cond isa LLVM.XorInst
-        x, y = map(recurse, collect(cond.operands))
-        return x === nothing || y === nothing ? nothing : x ⊻ y
-    elseif cond isa LLVM.SelectInst
-        c, x, y = map(recurse, collect(cond.operands))
-        c === nothing && return x === y ? x : nothing
-        return c ? x : y
-    end
-    return nothing
-end
-
-# the edges of the control flow that are left, and the replacements that decide a branch
-function remaining_edges(f::LLVM.Function, replacements)
-    edges = Set{Tuple{LLVM.BasicBlock,LLVM.BasicBlock}}()
-    folded = Set{LLVM.Value}()
-    seen = Set{LLVM.BasicBlock}([first(f.blocks)])
-    worklist = collect(seen)
-    while !isempty(worklist)
-        bb = pop!(worklist)
-        branch = LLVM.terminator(bb)
-        successors = collect(LLVM.BasicBlock, LLVM.successors(branch))
-        if branch isa LLVM.BrInst && LLVM.isconditional(branch)
-            used = Set{LLVM.Value}()
-            outcome = known_outcome(branch.condition, replacements, used)
-            if outcome !== nothing
-                union!(folded, used)
-                successors = successors[outcome ? (1:1) : (2:2)]
-            end
-        end
-        for next in successors
-            push!(edges, (bb, next))
-            next in seen && continue
-            push!(seen, next)
-            push!(worklist, next)
-        end
-    end
-    return edges, folded
-end
-
-
-## pass
-
-folds_ranges(target::AbstractCompilerTarget) = false
-folds_ranges(target::PTXCompilerTarget) =
-    is_enabled(target, "F54") && is_enabled(target, "F54fold")
-
-# may the back-end fuse a product into a sum that the IR does not mark as contractable?
-fuses_products(target::AbstractCompilerTarget) = false
-fuses_products(target::PTXCompilerTarget) = target.fma_contraction
-
-# a guard that is gone leaves behind the branch or `select` it decided, and dead arguments
-function fold_ranges!(job, f::LLVM.Function, am::LLVM.FunctionAnalysisManager)
-    changed = fold_ranges!(f, am[LLVM.DomTree]; exact=fuses_products(job.config.target))
-    changed == 0 && return PreservedAnalyses(AllAnalyses)
-    LLVM.invalidate!(am, PreservedAnalyses(CFGAnalyses))
-    @dispose pb=PassBuilder() begin
-        add!(pb, simplifycfg_pass(job, BasicSimplifyCFGOptions))
-        add!(pb, instcombine_pass(job))
-        run!(pb, f, am)
-    end
-    return PreservedAnalyses()
-end
-FPRangeFoldPass(job) =
-    FunctionPass("GPUFPRangeFold", (f, am) -> fold_ranges!(job, f, am); analyses=true)
