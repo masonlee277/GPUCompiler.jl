@@ -641,6 +641,7 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     share_exact_divisions!(job, mod)
     skip_division_scaling!(job, mod)
     drop_nan_guards!(job, mod)
+    split_minmax!(job, mod)
     if target.shared_recip !== :none
         shared_divisor_recip!(mod, target.shared_recip)
     end
