@@ -739,12 +739,10 @@ function lower_byval(@nospecialize(job::CompilerJob), mod::LLVM.Module, f::LLVM.
     # package). Materializing the byval as a caller stack slot below makes that metadata false, so
     # we strip it (JuliaLang/julia#44285).
     #
-    # We cannot defer this to Julia the way the inliner does. `CleanupIR` runs back in `optimize!`,
-    # while this is still a real by-pointer const argument whose metadata is true; the
-    # materialization that breaks it happens here, after the last Julia pass, so nothing downstream
-    # repairs it. `CleanupIR` also never touches `!alias.scope`/`!noalias`. The inliner copes with
-    # that because it clones alias scopes per instance, but `clone_into!` below copies the metadata
-    # verbatim, so we strip the whole package ourselves.
+    # We cannot defer this to Julia. `CleanupIR` runs back in `optimize!`, while this is still a real
+    # by-pointer const argument whose metadata is true; the materialization that breaks it happens
+    # here, after the last Julia pass, so nothing downstream repairs it. `CleanupIR` also never
+    # touches `!alias.scope`/`!noalias`, so we strip the whole package ourselves.
     for (i, param) in enumerate(f.parameters)
         byval[i] && strip_julia_const_region_metadata_from_derived_uses!(param)
     end

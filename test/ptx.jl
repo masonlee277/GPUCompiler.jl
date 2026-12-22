@@ -1254,6 +1254,98 @@ end
     @test occursin("!invariant.load", ir_inline)
 end
 
+@testset "inlining functions with reference arguments" begin
+    # Julia marks the loads of `pick` as reads of constant memory (JuliaLang/julia#44285). Once `pick` is
+    # inlined, they read a stack slot of the kernel, and have to see what the kernel stored there.
+    mod = @eval module $(gensym())
+        pick(xs, j) = @inbounds xs[j]
+        function kernel(p, i, j)
+            xs = (i, 2i, i + 7)
+            unsafe_store!(p, @noinline pick(xs, j))
+            return
+        end
+    end
+    tt = Tuple{Core.LLVMPtr{Int,1},Int,Int}
+
+    # inlined by our pipeline
+    @test @filecheck begin
+        @check_label "define ptx_kernel void @_Z6kernel"
+        @check_not "call"
+        @check_count 3 "store i64"
+        @check "[[X:%.+]] = load i64"
+        @check "store i64 [[X]]"
+        PTX.code_llvm(mod.kernel, tt; backend, kernel=true, dump_module=true, inline_helpers=true)
+    end
+
+    # inlined by libNVVM; the LLVM back-end keeps the call
+    if backend === :nvvm
+        @test @filecheck begin
+            @check_label ".entry _Z6kernel"
+            @check_not "call"
+            @check_count 3 "st.local.b64"
+            @check "ld.local.b64"
+            PTX.code_native(mod.kernel, tt; backend, kernel=true, dump_module=true)
+        end
+    end
+
+    # a function that LLVM has to inline
+    job, _ = PTX.create_job(mod.kernel, tt; backend, kernel=true)
+    Context(; opaque_pointers=true) do ctx
+        m = parse(LLVM.Module, """
+            target datalayout = "$(GPUCompiler.llvm_datalayout(job.config.target))"
+            define internal i64 @pick(ptr addrspace(11) %xs, i64 %j) alwaysinline {
+              %p = getelementptr i64, ptr addrspace(11) %xs, i64 %j
+              %x = load i64, ptr addrspace(11) %p, !tbaa !0, !invariant.load !3, !alias.scope !4, !noalias !5
+              ret i64 %x
+            }
+            define i64 @f(i64 %a, i64 %b, i64 %j) {
+              %xs = alloca [2 x i64]
+              %p = getelementptr i64, ptr %xs, i64 1
+              store i64 %a, ptr %xs, !tbaa !8, !alias.scope !5, !noalias !4
+              store i64 %b, ptr %p, !tbaa !8, !alias.scope !5, !noalias !4
+              %c = addrspacecast ptr %xs to ptr addrspace(11)
+              %x = call i64 @pick(ptr addrspace(11) %c, i64 %j)
+              ret i64 %x
+            }
+            !0 = !{!1, !1, i64 0, i64 1}
+            !1 = !{!"jtbaa_const", !2, i64 0}
+            !2 = !{!"jtbaa"}
+            !3 = !{}
+            !4 = !{!6}
+            !5 = !{!7}
+            !6 = !{!"jnoalias_const", !2}
+            !7 = !{!"jnoalias_stack", !2}
+            !8 = !{!9, !9, i64 0}
+            !9 = !{!"jtbaa_stack", !2, i64 0}
+            """)
+        GPUCompiler.optimize!(job, m, GPUCompiler.Relocations())
+        insts = collect(only(m.functions["f"].blocks).instructions)
+        @test count(inst -> inst isa LLVM.StoreInst, insts) == 2
+        @test only(last(insts).operands) isa LLVM.LoadInst
+        dispose(m)
+    end
+
+    # the metadata stays in the entry point, and on pointers that are passed by value
+    Context(; opaque_pointers=true) do ctx
+        m = parse(LLVM.Module, """
+            define i64 @f(ptr addrspace(11) %x, ptr addrspace(1) %y) {
+              %a = load i64, ptr addrspace(11) %x, !invariant.load !0
+              %b = load i64, ptr addrspace(1) %y, !invariant.load !0
+              %c = add i64 %a, %b
+              ret i64 %c
+            }
+            !0 = !{}
+            """)
+        loads = [inst for inst in only(m.functions["f"].blocks).instructions if inst isa LLVM.LoadInst]
+        is_invariant() = [haskey(inst.metadata, LLVM.MD_invariant_load) for inst in loads]
+        @test !GPUCompiler.strip_reference_argument_metadata!(m, "f")
+        @test is_invariant() == [true, true]
+        @test GPUCompiler.strip_reference_argument_metadata!(m, "kernel")
+        @test is_invariant() == [false, true]
+        dispose(m)
+    end
+end
+
 @testset "calling convention" begin
     @test @filecheck PTX.code_llvm(Tuple{}; backend, dump_module=true) do
         @check_not "ptx_kernel"
