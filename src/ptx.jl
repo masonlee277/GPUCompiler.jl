@@ -545,6 +545,7 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
         apply_transcendental_diet_pre_opt!(mod, job.config.target.math_diet;
                                            ftz=job.config.target.ftz)
     end
+    split_ordinary_powers!(job, mod)
     # Custom pre-opt IR pass plugins
     for pass! in ptx_pre_opt_passes(job)
         pass!(job, mod)
