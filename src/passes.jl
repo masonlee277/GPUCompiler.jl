@@ -57,8 +57,8 @@ this in the `__init__` of the package:
 __init__() = GPUCompiler.register_passes!(@__MODULE__, KernelPass("group", group_loads!))
 ```
 
-The passes run once per kernel, when the back-end has finished the optimized module, and are the
-last to change it before code generation. `compile` returns what they did as `meta.passes`.
+The passes run once per kernel, when the back-end has finished the optimized module. Only what a
+back-end does in `finish_kernel!` comes behind them. `compile` returns what they did as `meta.passes`.
 
 Code that was compiled with other passes isn't used again: their names are part of the
 [`CompilerConfig`](@ref). Inference doesn't depend on them.
@@ -111,6 +111,7 @@ function run_reference_passes!(@nospecialize(job::CompilerJob), mod::LLVM.Module
         registered.pass.reference && runs_pass(job, registered.pass.name) &&
             run_pass!(registered, job, mod, entry)
     end
+    job.config.kernel && finish_kernel!(job, mod, entry)
     return clean_up!(mod; simplify=true)
 end
 

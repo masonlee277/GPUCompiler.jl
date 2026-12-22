@@ -656,6 +656,19 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     return entry
 end
 
+function finish_kernel!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLVM.Module,
+                        entry::LLVM.Function)
+    # move what few threads reach to functions of its own
+    if !job.config.only_entry
+        apply_cold_region_outliner!(mod, entry; mode=job.config.target.cold_outline)
+    end
+
+    # store without filling the cache what the kernel only writes, and load 256 bytes at once from
+    # what it only reads
+    lower_ptx_streaming_mem!(job, mod, entry)
+    return
+end
+
 function _declare_pure_intrinsic!(mod::LLVM.Module, name::String, ft::LLVM.FunctionType)
     get!(mod.functions, name) do
         fn = LLVM.Function(mod, name, ft)

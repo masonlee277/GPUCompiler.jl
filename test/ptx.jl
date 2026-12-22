@@ -2639,9 +2639,20 @@ end
     @test !occursin("rcp.approx.ftz.f32", ptx_mk)
     @test !occursin("div.rn.f32", ptx_mk)
 
-    # 3. Streaming stores (`st.global.L1::no_allocate.L2::cache_hint`) & L2::256B loads:
+    # 3. Streaming stores (`st.global.L1::no_allocate.L2::cache_hint`) & L2::256B loads
     if backend === :nvptx
-        # 32B alignment guard & WAW safety on sm_100 paired v8 streaming stores
+        ptx_st = sprint(io -> PTX.code_native(io, mod.stream_kernel,
+                                              Tuple{mod.Buf, mod.Buf};
+                                              backend, cap=v"9.0", ptx=v"8.0", kernel=true,
+                                              alias_classes=[(2, 0, 1), (3, 0, 2)],
+                                              invariant_loads=true,
+                                              streaming_stores=[1],
+                                              l2_256b_loads=[2]))
+        @test occursin("createpolicy.fractional.L2::evict_first.b64", ptx_st)
+        @test occursin("st.global.L1::no_allocate.L2::cache_hint", ptx_st)
+        @test occursin("ld.global.nc.L2::256B", ptx_st)
+
+        # 4. 32B alignment guard & WAW safety on sm_100 paired v8 streaming stores
         LLVM.Context() do ctx
             function _mk_pair_mod(align1::Int, with_waw::Bool)
                 waw_line = with_waw ? "  store float 0.0, float addrspace(1)* %q, align 4, !alias.scope !2\n" : ""
@@ -2816,6 +2827,36 @@ end
     @test occursin("__sparse_warp_mask", ir_sp)
     @test occursin("sparse_warp_entry", ir_sp)
     @test occursin("ld.global.nc.u32", ir_sp)
+
+    # 5. Rare code gets a function of its own, after the passes of packages have run
+    mod_cold = @eval module $(gensym())
+        function kernel(p::Ptr{Float32}, x::Float32, y::Float32, active::Bool, rare::Bool)
+            active || return
+            if rare
+                Base.Cartesian.@nexprs 50 i -> x = x * y + Float32(i)
+            end
+            unsafe_store!(p, x)
+            return
+        end
+        outlined(mod) = any(f -> startswith(f.name, "gpu_cold"), mod.functions)
+        const seen = Bool[]
+        look!(job, mod, entry) = (push!(seen, outlined(mod)); nothing)
+    end
+    tt_cold = Tuple{Ptr{Float32},Float32,Float32,Bool,Bool}
+    cold(; kwargs...) = first(PTX.create_job(mod_cold.kernel, tt_cold; backend, cap=v"9.0",
+                                             ptx=v"8.0", kernel=true, kwargs...))
+    is_outlined(job) = GPUCompiler.compile((mod, _) -> mod_cold.outlined(mod), :llvm, job)
+    @test !is_outlined(cold(; cold_outline=:none))
+    job = cold(; cold_outline=:sese)
+    @test is_outlined(job)
+    @test !is_outlined(CompilerJob(job.source, CompilerConfig(job.config; only_entry=true)))
+    GPUCompiler.register_passes!(mod_cold, GPUCompiler.KernelPass("look", mod_cold.look!))
+    try
+        @test is_outlined(cold(; cold_outline=:sese))
+        @test mod_cold.seen == [false]
+    finally
+        GPUCompiler.register_passes!(mod_cold)
+    end
 
     # 6. Soundness regressions for transcendental diet, outliner, DualScalarSLP, and SparseWarpDispatch
     LLVM.Context() do ctx

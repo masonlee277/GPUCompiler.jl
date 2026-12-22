@@ -708,6 +708,10 @@ end
             end
 
             passes = run_passes!(job, ir, entry)
+            for (job′, fn′) in entrypoints
+                job′.config.kernel || continue
+                finish_kernel!(job′, ir, job′ === job ? entry : ir.functions[fn′])
+            end
         end
 
         # replace non-entry function definitions with a declaration
