@@ -72,6 +72,7 @@ function optimize!(@nospecialize(job::CompilerJob), mod::LLVM.Module,
             register!(pb, AnnotateThrowBranchesPass())
             register!(pb, GPULowerJuliaAddrspacesPass(job))
             entry === nothing || begin
+                register!(pb, SamePointersPass(job, entry))
                 register!(pb, ArgumentAliasScopesPass(job, entry; export_streaming=false))
                 register!(pb, ArgumentAliasScopesPass(job, entry; export_streaming=true))
             end
@@ -137,7 +138,9 @@ function buildNewPMPipeline!(mpm, @nospecialize(job::CompilerJob), opt_level;
     buildEarlyOptimizerPipeline(mpm, job, opt_level)
     # Pass 1: once inlining and SROA have exposed argument provenance, attach scoped
     # noalias + !invariant.load before loop/scalar/vector passes (without premature !nontemporal).
+    # (before that, pointers that are the same become one, so that the passes behind merge what is loaded through them)
     if entry !== nothing && opt_level >= 2
+        add!(mpm, SamePointersPass(job, entry))
         add!(mpm, ArgumentAliasScopesPass(job, entry; export_streaming=false))
     end
     add!(mpm, FunctionPassManager()) do fpm

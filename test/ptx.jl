@@ -1173,6 +1173,37 @@ end
     @test !occursin("ijl_apply_generic", ir_generic)
     @test !occursin("!invariant.load", ir_generic)
 
+    # pointers that are the same, in a field and by themselves, are read once, and what is loaded through them, too
+    mod_same = @eval module $(gensym())
+        using LLVM.Interop: unsafe_load, unsafe_store!
+        struct Buffer
+            ptr::Core.LLVMPtr{Float32,1}
+        end
+        struct Nested
+            a::Tuple{Buffer,Int64}
+            b::Tuple{Int64,Buffer}
+        end
+        # (large enough to be passed by reference)
+        struct Large
+            numbers::NTuple{64,Int64}
+            b::Buffer
+        end
+        function kernel(y::Buffer, n::Nested, x::Buffer, l::Large)
+            a, b, c, d = map(b -> unsafe_load(b.ptr, 3, Val(4)), (n.a[1], n.b[2], x, l.b))
+            unsafe_store!(y.ptr, a * b + c * d + l.numbers[5], 1, Val(4))
+            return
+        end
+    end
+    tt_same = Tuple{mod_same.Buffer, mod_same.Nested, mod_same.Buffer, mod_same.Large}
+    classes_same = [(2, 0, 1), (3, 0, 2), (3, 24, 2), (4, 0, 2), (5, 512, 2)]
+    loads(; kwargs...) = count("load float", sprint(io -> PTX.code_llvm(io, mod_same.kernel, tt_same; backend, kernel=true,
+                                                                       raw=true, alias_classes=classes_same, kwargs...)))
+    @test loads() == 4
+    @test loads(same_pointers=[(3, 24, 3, 0), (4, 0, 3, 0), (5, 512, 3, 0)]) == 1
+    @test loads(same_pointers=[(4, 0, 3, 0)]) == 3
+    @test loads(same_pointers=[(4, 0, 3, 24), (5, 512, 3, 24)]) == 2
+    @test loads(same_pointers=NTuple{4,Int}[]) == 4
+
     # pure/read-only InlineAsm never poisons write/read attribution, and two-phase
     # ArgumentAliasScopesPass exports write-only streaming & read-only L2::256B scopes
     mod_stream = @eval module $(gensym())
