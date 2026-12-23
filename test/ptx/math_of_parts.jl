@@ -13,7 +13,7 @@
     backends = GPUCompiler._find_llvmgpu_path() === nothing ? (:nvptx, :nvvm) : (:nvptx, :nvvm, :llvmgpu)
 
     mod = @eval module $(gensym())
-        using GPUCompiler: with_math
+        using GPUCompiler: with_math, with_accuracy
         using Core.Intrinsics: sqrt_llvm
         store!(out, x, n) = Base.pointerset(out, x, n, 4)
         # each division is one of the same numbers as in all other parts
@@ -41,6 +41,41 @@
             numbers(out, 0, a, b, c, d)
             with_math(outer, first, out, 6, a, b, c, d, second)
         end
+
+        # calculations that name their accuracy, in a kernel that also divides outside of them
+        function named(out, a, b, c, d, first, second)
+            numbers(out, 0, a, b, c, d)
+            with_accuracy(numbers, first, out, 6, a, b, c, d)
+            with_accuracy(numbers, second, out, 12, a, b, c, d)
+        end
+        @inline function outer_named(out, n, a, b, c, d, second)
+            numbers(out, n, a, b, c, d)
+            with_accuracy(numbers, second, out, n + 6, a, b, c, d)
+        end
+        function nested_named(out, a, b, c, d, first, second)
+            numbers(out, 0, a, b, c, d)
+            with_accuracy(outer_named, first, out, 6, a, b, c, d, second)
+        end
+        all_named(out, a, b, c, d, name) = with_accuracy(numbers, name, out, 0, a, b, c, d)
+        # branches and a loop, inside of a calculation and around it
+        @inline function some_of(out, n, a, b, c, d)
+            d || return nothing
+            for i in 1:n
+                numbers(out, 6i, a, b, c, i > 3)
+            end
+            return nothing
+        end
+        function in_branches(out, n, a, b, c, d, name)
+            for i in 1:n
+                if i > 2
+                    with_accuracy(some_of, name, out, i, a, b, c, d)
+                else
+                    store!(out, a / b, i)
+                end
+            end
+            return
+        end
+        calling_named(out, a, b, name) = (store!(out, ratio(a, b), 2); with_accuracy(called, name, out, a, b); return)
 
         # a function that both parts call, and that stays one
         @noinline ratio(a, b) = a / b
@@ -87,10 +122,50 @@
         end
     end
 
+    # calculations that name their accuracy have it, and all else in the kernel is exact, whatever its options are
+    accuracies = Tuple(name => math_of(; o...) for (name, o) in pairs(options))
+    @testset "named, $backend, $whole" for backend in backends, whole in keys(options)
+        alone = map(o -> stored(mod.alone; backend, o...), options)
+        for first in keys(options), second in keys(options), kernel in (mod.named, mod.nested_named)
+            types = (Val{first}, Val{second})
+            found, expected = stored(kernel, types...; backend, options[whole]..., accuracies), [alone.exact; alone[first]; alone[second]]
+            @test [found[n] => expected[n] for n in eachindex(found, expected) if found[n] != expected[n]] == []
+            # `()`: the caller says how accurate the whole kernel is
+            @test stored(kernel, types...; backend, options[whole]..., accuracies=()) == repeat(alone[whole], 3)
+        end
+    end
+
+    @testset "a kernel that is one calculation, $backend, $name" for backend in backends, name in keys(options)
+        code(kernel, types...) = replace(sprint(io -> PTX.code_native(io, kernel, Tuple{Ptr{Float32},Float32,Float32,Float32,Bool,types...}; cap=v"9.0", ptx=v"8.0", kernel=true, backend, options[name]..., accuracies)),
+                                         r"\w*(alone|all_named)\w*" => "kernel")
+        @test code(mod.all_named, Val{name}) == code(mod.alone)
+    end
+
+    @testset "in branches, $backend" for backend in backends
+        code(; o...) = sprint(io -> PTX.code_native(io, mod.in_branches, Tuple{Ptr{Float32},Int,Float32,Float32,Float32,Bool,Val{:fast}}; cap=v"9.0", ptx=v"8.0", kernel=true, backend, o...))
+        exact, both, fast = code(; accuracies=()), code(; options.fast..., accuracies), code(; options.fast..., accuracies=())
+        divisions(ptx) = (count("div.rn.f32", ptx), count("approx", ptx) > 0)
+        @test divisions(exact)[1] > divisions(both)[1] == 1 && divisions(both)[2]
+        @test divisions(fast) == (0, true)
+    end
+
+    # nobody has said what the names are
+    needed = try
+        PTX.code_native(devnull, mod.named, Tuple{Ptr{Float32},Float32,Float32,Float32,Bool,Val{:fast},Val{:full}}; cap=v"9.0", ptx=v"8.0", kernel=true)
+    catch err
+        err
+    end
+    @test needed isa GPUCompiler.AccuraciesNeeded && needed.names == [:fast, :full] && !needed.shared_memory
+
     # two copies of a function, one for each accuracy
     for (name, division) in ((names.fast, "div.approx.f32"), (names.corrected, "rcp.approx.f32"))
         ptx = sprint(io -> PTX.code_native(io, mod.calling, Tuple{Ptr{Float32},Float32,Float32,Val{name}};
                                            cap=v"9.0", ptx=v"8.0", kernel=true, dump_module=true))
+        @test count("div.rn.f32", ptx) == count(division, ptx) == 1
+    end
+    for (name, division) in ((:fast, "div.approx.f32"), (:corrected, "rcp.approx.f32"))
+        ptx = sprint(io -> PTX.code_native(io, mod.calling_named, Tuple{Ptr{Float32},Float32,Float32,Val{name}};
+                                           cap=v"9.0", ptx=v"8.0", kernel=true, dump_module=true, accuracies))
         @test count("div.rn.f32", ptx) == count(division, ptx) == 1
     end
 end
