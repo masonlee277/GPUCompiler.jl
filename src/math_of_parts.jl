@@ -105,15 +105,25 @@ function own_callees!(part::Vector{LLVM.Function}, math::MathOptions, is_copied)
     return
 end
 
+# The operations whose accuracy the options choose. LLVM turns the intrinsics, which libdevice has, into the
+# others. Those with the flag `afn` have an accuracy of their own.
+chosen_math(inst::LLVM.Instruction) = nothing
+chosen_math(inst::LLVM.FDivInst) = inst.fast_math.afn ? nothing : ("fdiv", collect(inst.operands))
+function chosen_math(call::LLVM.CallInst)
+    calls_intrinsic(call, "llvm.nvvm.div.rn.f") && return "fdiv", collect(call.arguments)
+    calls_intrinsic(call, "llvm.nvvm.sqrt.rn.f") && return "sqrt", collect(call.arguments)
+    calls_intrinsic(call, "llvm.sqrt.") && !call.fast_math.afn && return "sqrt", collect(call.arguments)
+    return nothing
+end
+
 function hide_math!(functions, math::MathOptions)
     @dispose builder=IRBuilder() begin
         for f in functions, bb in f.blocks, inst in collect(bb.instructions)
-            name = inst isa LLVM.FDivInst ? "fdiv" :
-                   inst isa LLVM.CallInst && calls_intrinsic(inst, "llvm.sqrt.") ? "sqrt" : continue
             T = inst.value_type
             (T isa LLVM.VectorType ? T.element_type : T) == LLVM.FloatType() || continue
-            inst.fast_math.afn && continue        # (its accuracy belongs to it already)
-            arguments = collect(inst isa LLVM.CallInst ? inst.arguments : inst.operands)
+            chosen = chosen_math(inst)
+            chosen === nothing && continue
+            name, arguments = chosen
             type = LLVM.FunctionType(T, [T for _ in arguments])
             hidden = _declare_pure_intrinsic!(LLVM.parent(f), "$HIDDEN$name.$math.$T", type)
             append!(hidden.function_attributes, [EnumAttribute("willreturn"), EnumAttribute("speculatable")])
