@@ -715,6 +715,13 @@ kernel_state_type(@nospecialize(job::CompilerJob)) = Nothing
 # arguments that satisfy these facts, so they need to be part of the job's params.
 kernel_argument_alias_classes(@nospecialize(job::CompilerJob)) = nothing
 
+# Which pointers in the arguments of a kernel are equal, as established by the caller of the kernel.
+# Returns `nothing`, or a vector of `(arg, offset, first_arg, first_offset)` tuples: the pointer stored
+# at byte `offset` of Julia-level argument `arg` (as in `kernel_argument_alias_classes`) is the one
+# that is stored at byte `first_offset` of argument `first_arg`. Like the alias classes, this needs to
+# be part of the job's params.
+kernel_argument_same_pointers(@nospecialize(job::CompilerJob)) = nothing
+
 # Whether loads from memory of an alias class that the kernel does not write to (see
 # `kernel_argument_alias_classes`) should be marked invariant, which lets back-ends use
 # non-coherent loads. Returns `false` (none), `true` (every unwritten class), or an iterable

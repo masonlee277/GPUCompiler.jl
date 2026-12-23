@@ -16,19 +16,23 @@ struct CompilerParams <: AbstractCompilerParams
     l2_256b_loads::Any
     argument_reach::Any
     small_integers::Any
+    same_pointers::Any
     CompilerParams(patch::Bool=false, exception_sites::Bool=false,
                    opaque_strings::Bool=false, alias_classes=nothing,
                    invariant_loads=false, streaming_stores=false,
-                   l2_256b_loads=false, argument_reach=nothing, small_integers=nothing) =
+                   l2_256b_loads=false, argument_reach=nothing, small_integers=nothing,
+                   same_pointers=nothing) =
         new(patch, exception_sites, opaque_strings, alias_classes,
             invariant_loads, streaming_stores, l2_256b_loads, argument_reach,
-            small_integers)
+            small_integers, same_pointers)
 end
 
 PTXCompilerJob = CompilerJob{PTXCompilerTarget,CompilerParams}
 
 GPUCompiler.kernel_argument_alias_classes(@nospecialize(job::PTXCompilerJob)) =
     job.config.params.alias_classes
+GPUCompiler.kernel_argument_same_pointers(@nospecialize(job::PTXCompilerJob)) =
+    job.config.params.same_pointers
 GPUCompiler.kernel_argument_invariant_loads(@nospecialize(job::PTXCompilerJob)) =
     job.config.params.invariant_loads
 GPUCompiler.kernel_argument_streaming_stores(@nospecialize(job::PTXCompilerJob)) =
@@ -109,7 +113,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                     exception_sites::Bool=false, opaque_strings::Bool=false,
                     alias_classes=nothing, invariant_loads=false,
                     streaming_stores=false, l2_256b_loads=false, argument_reach=nothing,
-                    small_integers=nothing,
+                    small_integers=nothing, same_pointers=nothing,
                     disable=GPUCompiler.default_disabled(), kwargs...)
     config_kwargs, kwargs = GPUToolbox.partition_kwargs(kwargs, GPUCompiler.CONFIG_KWARGS)
     source = methodinstance(typeof(func), Base.to_tuple_type(types), Base.get_world_counter())
@@ -124,7 +128,7 @@ function create_job(@nospecialize(func), @nospecialize(types);
                                  debuginfo=target_debuginfo)
     params = CompilerParams(patch, exception_sites, opaque_strings, alias_classes,
                             invariant_loads, streaming_stores, l2_256b_loads, argument_reach,
-                            small_integers)
+                            small_integers, same_pointers)
     config = CompilerConfig(target, params; kernel=false, config_kwargs...)
     CompilerJob(source, config), kwargs
 end
