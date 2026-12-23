@@ -552,6 +552,7 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
     if job.config.target.fastmath
         apply_fastmath!(mod)
     end
+    separate_parts!(mod, MathOptions(job.config.target); job.config.target.ftz)
     # Pre-opt transcendental diet (before libdevice bodies are inlined by `optimize!`)
     if job.config.target.math_diet !== :none
         apply_transcendental_diet_pre_opt!(mod, job.config.target.math_diet;
@@ -645,20 +646,7 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
     end
 
     # Stage 4: transcendental diet + shared-divisor recip + approximate divisions + dual-scalar SLP
-    if target.math_diet !== :none
-        apply_transcendental_diet_post_opt!(mod, target.math_diet; ftz=target.ftz)
-    end
-    if target.shared_recip !== :none
-        shared_divisor_recip!(mod, target.shared_recip)
-    end
-    if !target.fastmath
-        if target.prec_div == 0 && is_enabled(target, "F54div")
-            # (with `ftz`, back-ends select an instruction with `.ftz` for the flag)
-            target.ftz ? lower_fdiv!(mod, "llvm.nvvm.div.approx.f") : approximate_fdiv!(mod)
-        elseif target.prec_div < 2 && target.backend !== :nvvm      # (libNVVM has an option for it)
-            lower_fdiv!(mod, "llvm.nvvm.div.full")
-        end
-    end
+    lower_math!(mod, target)
     if target.dual_scalar_slp
         DualScalarSLP.merge_twin_predicate_diamonds!(entry)
         DualScalarSLP.dual_scalar_pack!(mod; pack_selects=true, pack_phis=true)
@@ -2172,7 +2160,7 @@ end
 ## NVVM back-end
 
 # the options for a job, and the architecture they target
-function nvvm_options(@nospecialize(job::CompilerJob{PTXCompilerTarget}))
+function nvvm_options(@nospecialize(job::CompilerJob{PTXCompilerTarget}); explicit_divisions::Bool=false)
     target = job.config.target
     arch = replace(cpu_name(target), "sm_" => "compute_")
 
@@ -2203,7 +2191,7 @@ function nvvm_options(@nospecialize(job::CompilerJob{PTXCompilerTarget}))
     if target.fastmath
         append!(options, ["-prec-div=0", "-prec-sqrt=0"])
     else
-        push!(options, target.prec_div <= 1 ? "-prec-div=0" : "-prec-div=1")
+        push!(options, target.prec_div <= 1 && !explicit_divisions ? "-prec-div=0" : "-prec-div=1")
         push!(options, target.prec_sqrt ? "-prec-sqrt=1" : "-prec-sqrt=0")
     end
     contracts_products(target) || push!(options, "-fma=0")
@@ -2229,7 +2217,7 @@ function nvvm_codegen(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::L
         LLVM.strip_debuginfo!(mod)
     end
     legalize_nvvm!(mod; lto)
-    options, arch = nvvm_options(job)
+    options, arch = nvvm_options(job; explicit_divisions=haskey(mod.metadata, "gpucompiler.explicit_divisions"))
     lto && push!(options, "-gen-lto")
 
     input = bitcode(mod)
@@ -2897,8 +2885,9 @@ PTXFSqrtFastPass() = ModulePass("ptx-fsqrt-fast", ptx_fsqrt_fast!)
 
 # libNVVM ignores the `afn` flag, only approximating f32 division and square roots when
 # asked to for the entire module (`-prec-div=0`, `-prec-sqrt=0`, and then with the slower
-# `div.full`), so select the approximate instructions as NVPTX does
-function lower_approx_math!(mod::LLVM.Module)
+# `div.full`), so select the approximate instructions as NVPTX does. With `reciprocal_in_ptx`, also
+# for NVPTX, which has no intrinsic for `rcp.approx.f32`.
+function lower_approx_math!(mod::LLVM.Module; reciprocal_in_ptx::Bool=false)
     f32 = LLVM.FloatType()
     is_f32(T) = T == f32 || (T isa LLVM.VectorType && T.element_type == f32)
     function is_approx_sqrt(inst)
@@ -2926,7 +2915,9 @@ function lower_approx_math!(mod::LLVM.Module)
         # `lane(v)` gives the current lane of a value of the same type
         function replace_lanes!(f, inst)
             suffix = flushes_f32_denormals(LLVM.parent(LLVM.parent(inst))) ? ".ftz.f" : ".f"
-            intrinsic(name, ft) = declare("llvm.nvvm.$name.approx$suffix", ft)
+            intrinsic(name, ft) = name == "rcp" && reciprocal_in_ptx && suffix == ".f" ?
+                LLVM.InlineAsm(ft, "rcp.approx.f32 \$0, \$1;", "=f,f", false) :
+                declare("llvm.nvvm.$name.approx$suffix", ft)
             position!(builder, LLVM.before(inst))
             T = inst.value_type
             replacement = if T isa LLVM.VectorType
@@ -2955,7 +2946,8 @@ function lower_approx_math!(mod::LLVM.Module)
                         call!(builder, unary, intrinsic("rsqrt", unary),
                               [lane(rhs.operands[1])])
                     else
-                        call!(builder, unary, intrinsic("rcp", unary), [lane(rhs)])
+                        rcp = call!(builder, unary, intrinsic("rcp", unary), [lane(rhs)])
+                        reciprocal_in_ptx ? _mark_call_readnone!(rcp) : rcp
                     end
                 else
                     call!(builder, binary, intrinsic("div", binary), [numerator, lane(rhs)])

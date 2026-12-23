@@ -36,7 +36,7 @@ const _CBRT2_2 = Float32(2.0^(2 / 3))
 # ==============================================================================
 # PASS B1 (Strict 0-ULP): ConstantPowExactPass + RcpConstFoldPass
 # ==============================================================================
-function rcp_const_and_exact_pow!(mod::LLVM.Module)
+function rcp_const_and_exact_pow!(mod::LLVM.Module; powf::String="__nv_powf")
     f32 = LLVM.FloatType()
     ft1 = LLVM.FunctionType(f32, [f32])
 
@@ -60,7 +60,7 @@ function rcp_const_and_exact_pow!(mod::LLVM.Module)
                             n_rcp_folded += 1
                         end
                     end
-                elseif op isa LLVM.Function && LLVM.name(op) == "__nv_powf"
+                elseif op isa LLVM.Function && LLVM.name(op) == powf
                     x, y = LLVM.operands(inst)[1], LLVM.operands(inst)[2]
                     y isa LLVM.ConstantFP || continue
                     c = convert(Float32, y)
@@ -172,7 +172,8 @@ function emit_1mufu_cbrt!(builder::LLVM.IRBuilder, x::LLVM.Value, f32, i32,
     return LLVM.call!(builder, ft2, csgn_fn, [y1z, x])
 end
 
-function apply_transcendental_diet_pre_opt!(mod::LLVM.Module, tier::Symbol; ftz::Bool=false)
+function apply_transcendental_diet_pre_opt!(mod::LLVM.Module, tier::Symbol; ftz::Bool=false,
+                                            functions=LLVM.functions(mod))
     tier === :none && return (n_trans=0, n_pow_exact=0)
 
     f32 = LLVM.FloatType()
@@ -191,7 +192,7 @@ function apply_transcendental_diet_pre_opt!(mod::LLVM.Module, tier::Symbol; ftz:
     n_trans = 0
     n_pow_exact = 0
     @dispose builder=LLVM.IRBuilder() begin
-        for f in LLVM.functions(mod)
+        for f in functions
             LLVM.isdeclaration(f) && continue
             # Never rewrite inside libdevice math implementations themselves!
             startswith(LLVM.name(f), "__nv_") && continue
@@ -263,10 +264,11 @@ function apply_transcendental_diet_pre_opt!(mod::LLVM.Module, tier::Symbol; ftz:
     return (; n_trans, n_pow_exact)
 end
 
-function apply_transcendental_diet_post_opt!(mod::LLVM.Module, tier::Symbol; ftz::Bool=false)
+function apply_transcendental_diet_post_opt!(mod::LLVM.Module, tier::Symbol; ftz::Bool=false,
+                                             powf::String="__nv_powf")
     tier === :none && return (n_fdiv=0, n_sqrt=0, n_rcp_fold=0, n_pow_exact=0)
 
-    exact_res = rcp_const_and_exact_pow!(mod)
+    exact_res = rcp_const_and_exact_pow!(mod; powf)
     tier === :exact_0ulp && return (n_fdiv=0, n_sqrt=0,
                                     n_rcp_fold=exact_res.n_rcp_folded,
                                     n_pow_exact=exact_res.n_pow_rewritten)
