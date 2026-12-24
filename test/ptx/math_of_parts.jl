@@ -75,6 +75,13 @@
             end
             return
         end
+        unnamed(out, a, b) = (store!(out, a / b, 1); return)
+        # a part of a joined kernel that names an accuracy itself
+        @inline inner(out, a, b, name) = with_accuracy(called, name, out, a, b)
+        part_with_name(out, a, b, part, name) = (store!(out, a / b, 2); with_math(inner, part, out, b, a, name); return)
+        # a calculation that can end with an error, and an exact division behind it
+        @inline checked(out, a, b) = (a > 0 || throw(DomainError(a)); store!(out, a / b, 1))
+        behind_an_error(out, a, b, name) = (with_accuracy(checked, name, out, a, b); store!(out, b / a, 2); return)
         calling_named(out, a, b, name) = (store!(out, ratio(a, b), 2); with_accuracy(called, name, out, a, b); return)
 
         # a function that both parts call, and that stays one
@@ -136,9 +143,9 @@
     end
 
     @testset "a kernel that is one calculation, $backend, $name" for backend in backends, name in keys(options)
-        code(kernel, types...) = replace(sprint(io -> PTX.code_native(io, kernel, Tuple{Ptr{Float32},Float32,Float32,Float32,Bool,types...}; cap=v"9.0", ptx=v"8.0", kernel=true, backend, options[name]..., accuracies)),
+        code(kernel, types...; accuracies=accuracies) = replace(sprint(io -> PTX.code_native(io, kernel, Tuple{Ptr{Float32},Float32,Float32,Float32,Bool,types...}; cap=v"9.0", ptx=v"8.0", kernel=true, backend, options[name]..., accuracies)),
                                          r"\w*(alone|all_named)\w*" => "kernel")
-        @test code(mod.all_named, Val{name}) == code(mod.alone)
+        @test code(mod.all_named, Val{name}) == code(mod.alone; accuracies=())
     end
 
     @testset "in branches, $backend" for backend in backends
@@ -148,6 +155,29 @@
         @test divisions(exact)[1] > divisions(both)[1] == 1 && divisions(both)[2]
         @test divisions(fast) == (0, true)
     end
+
+    # A kernel has no calculation (any more) that names its accuracy, but gets the options of one that had: it is exact
+    for backend in backends
+        ptx = sprint(io -> PTX.code_native(io, mod.unnamed, Tuple{Ptr{Float32},Float32,Float32}; cap=v"9.0", ptx=v"8.0", kernel=true, backend, options.fast..., accuracies))
+        @test occursin("div.rn.f32", ptx) && !occursin("approx", ptx)
+    end
+    # `()`: a name says nothing. In a part of a joined kernel, that isn't the accuracy of the whole kernel
+    for backend in backends
+        ptx = sprint(io -> PTX.code_native(io, mod.part_with_name, Tuple{Ptr{Float32},Float32,Float32,Val{names.corrected},Val{:corrected}};
+                                           cap=v"9.0", ptx=v"8.0", kernel=true, dump_module=true, backend, options.fast..., accuracies=()))
+        @test count("div.approx.f32", ptx) == count("rcp.approx.f32", ptx) == 1
+        # where the options are those of another kernel, this part would have other bits than alone
+        @test_throws GPUCompiler.AccuraciesNeeded PTX.code_native(devnull, mod.part_with_name, Tuple{Ptr{Float32},Float32,Float32,Val{names.exact},Val{:corrected}};
+                                                                  cap=v"9.0", ptx=v"8.0", kernel=true, dump_module=true, backend, options.fast..., accuracies=())
+    end
+    # what is behind a calculation is exact, also if an error can end it
+    for backend in backends
+        ptx = sprint(io -> PTX.code_native(io, mod.behind_an_error, Tuple{Ptr{Float32},Float32,Float32,Val{:fast}}; cap=v"9.0", ptx=v"8.0", kernel=true, backend, options.fast..., accuracies))
+        @test count("div.rn.f32", ptx) == count("div.approx.f32", ptx) == 1
+    end
+    # a name that wasn't there when somebody said what the names are
+    @test_throws GPUCompiler.AccuraciesNeeded PTX.code_native(devnull, mod.calling_named, Tuple{Ptr{Float32},Float32,Float32,Val{:corrected}}; cap=v"9.0", ptx=v"8.0", kernel=true,
+                                                              options.fast..., accuracies=(:fast => math_of(prec_div=0),))
 
     # nobody has said what the names are
     needed = try

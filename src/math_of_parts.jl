@@ -106,14 +106,21 @@ end
 struct Accuracies
     entry::Dict{LLVM.Function,MathOptions}
     whole::MathOptions
-    named::Dict{String,MathOptions}
+    # (`nothing`: the name says nothing, and the calculation has the accuracy of what is around it)
+    named::Dict{String,Union{Nothing,MathOptions}}
 end
 
-begins(a::Accuracies, call) = nothing
-function begins(a::Accuracies, call::LLVM.CallInst)
+# The accuracy that begins with this instruction, where it was `now` before, or `nothing` if none does
+begins(a::Accuracies, call, now) = nothing
+function begins(a::Accuracies, call::LLVM.CallInst, now)
     callee = call.called_operand
     callee isa LLVM.Function || return nothing
-    startswith(callee.name, CALCULATION) && return a.named[callee.name]
+    if startswith(callee.name, CALCULATION)
+        a.named[callee.name] === nothing || return a.named[callee.name]
+        # The options are for another kernel that was joined with this one. Alone, this one has the accuracies that it names
+        now == EXACT != a.whole && throw(AccuraciesNeeded([Symbol(chopprefix(callee.name, CALCULATION))], false))
+        return now
+    end
     startswith(callee.name, PART) && return parse(MathOptions, chopprefix(callee.name, PART))
     return nothing
 end
@@ -139,7 +146,7 @@ function each_instruction(visit, a::Accuracies, f::LLVM.Function)
         inside = at_entry[bb] === nothing ? nothing : copy(at_entry[bb])
         for inst in bb.instructions
             inside === nothing && break
-            math = begins(a, inst)
+            math = begins(a, inst, last(inside))
             math === nothing || push!(inside, math)
             ends(inst) && pop!(inside)
         end
@@ -158,7 +165,7 @@ function each_instruction(visit, a::Accuracies, f::LLVM.Function)
         inside = get(at_entry, bb, [a.whole])      # (nothing branches to a block without an entry here)
         inside = inside === nothing ? nothing : copy(inside)
         for inst in collect(bb.instructions)
-            math = begins(a, inst)
+            math = inside === nothing ? nothing : begins(a, inst, last(inside))
             if inside === nothing
                 has_math(inst) && error("a calculation that names its accuracy is left in the middle, so it isn't known how accurate `$(string(inst))` should be")
                 continue
@@ -176,17 +183,19 @@ function each_instruction(visit, a::Accuracies, f::LLVM.Function)
 end
 
 # Give each part and each calculation functions of its own, and hide what it computes in another way than the kernel.
-# Runs before the optimizer, on the module with all libraries. `named`: the accuracies that calculations can name, or `()`, and then they have that of the kernel.
+# Runs before the optimizer, on the module with all libraries. `named`: the accuracies that calculations can name, or `()`, and then they have
+# that of the kernel or the part around them.
 function separate_parts!(mod::LLVM.Module, whole::MathOptions; ftz::Bool=false, named=())
     markers = filter(f -> startswith(f.name, PART) || startswith(f.name, CALCULATION) || f.name == CALCULATION_ENDS, collect(mod.functions))
-    isempty(markers) && return
+    # (without a calculation that names its accuracy, all of the kernel is exact if there are names)
+    isempty(markers) && (isempty(named) || whole == EXACT) && return
     parts = unique(LLVM.parent(LLVM.parent(use.user::LLVM.CallInst)) for marker in markers if startswith(marker.name, PART) for use in marker.uses)
     for f in parts
         delete!(f.function_attributes, EnumAttribute("noinline"))
         push!(f.function_attributes, EnumAttribute("alwaysinline"))
     end
     accuracies = Accuracies(Dict{LLVM.Function,MathOptions}(), whole,
-                            Dict(f.name => isempty(named) ? whole : last(named[findfirst(==(Symbol(chopprefix(f.name, CALCULATION))) ∘ first, named)])
+                            Dict(f.name => isempty(named) ? nothing : last(named[findfirst(==(Symbol(chopprefix(f.name, CALCULATION))) ∘ first, named)])
                                  for f in markers if startswith(f.name, CALCULATION)))
     if !isempty(named)      # what no calculation has is exact
         for f in mod.functions

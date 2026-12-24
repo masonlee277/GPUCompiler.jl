@@ -558,9 +558,10 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
         apply_fastmath!(mod)
     end
     named = job.config.target.accuracies
-    if named === nothing
+    if named !== ()
+        # (also if a method has changed since, and names another one)
         needed = accuracies_needed(mod)
-        needed === nothing || throw(needed)
+        needed === nothing || named !== nothing && issubset(needed.names, map(first, named)) || throw(needed)
     end
     separate_parts!(mod, MathOptions(job.config.target); job.config.target.ftz, named=something(named, ()))
     # Pre-opt transcendental diet (before libdevice bodies are inlined by `optimize!`)
