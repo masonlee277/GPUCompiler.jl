@@ -378,6 +378,9 @@ function is_made_of_addresses(pointers::ArgumentPointers, index::LLVM.Value)
             also((value.operands[1],), path)
         elseif value isa LLVM.CallBase && has_body(value.called_operand)
             also(returned_values(value.called_operand), path)
+        elseif value isa LLVM.CallBase && !isempty(path) && only_numbers(value.value_type) && only_computes(value)
+            # (one of several results, like the quotients of divisions in assembly)
+            also(value.arguments, Int[])
         elseif !isempty(path) || !(value isa LLVM.Instruction) || value.value_type isa LLVM.PointerType || value isa LLVM.PtrToIntInst ||
                value isa LLVM.CallBase && !only_computes(value)
             return true
@@ -387,6 +390,8 @@ function is_made_of_addresses(pointers::ArgumentPointers, index::LLVM.Value)
     end
     return false
 end
+
+only_numbers(T::LLVMType) = T isa LLVM.StructType && all(field -> field isa Union{LLVM.IntegerType,LLVM.FloatingPointType}, T.elements)
 
 # What is in arrays is data (see above), and so are constants. All other memory may hold an address that the kernel has put
 # there itself, such as shared memory, or the parameters, which are in the space of constants on some devices.

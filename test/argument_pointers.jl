@@ -335,6 +335,27 @@ end
             """) do of, _, pointers, named
         @test of("by_x") == :unknown
     end
+    # One of several results of a calculation is a number, if nothing went into it that has to do with an address
+    traced("""
+            %f = sitofp i64 %n to float
+            %q = call { float, float } asm "@!\$4 bra \$\$L_\${:uid};\\0Adiv.rn.f32 \$0, \$2, \$3;\\0Adiv.rn.f32 \$1, \$3, \$2;\\0A\$\$L_\${:uid}:", "=f,=f,f,f,b"(float %f, float 3.0, i1 false)
+            %q1 = extractvalue { float, float } %q, 1
+            %i = fptosi float %q1 to i64
+            %by_quotient = getelementptr i8, ptr %a, i64 %i
+            %number = add i64 %b, 0
+            %two = call { i64, i64 } asm "add.s64 \$0, \$2, 1; mov.b64 \$1, \$2;", "=l,=l,l"(i64 %number)
+            %t1 = extractvalue { i64, i64 } %two, 1
+            %by_address = getelementptr i8, ptr %a, i64 %t1
+            %loaded = call { i64, i64 } asm "ld.v2.u64 {\$0, \$1}, [\$2];", "=l,=l,l"(i64 5)
+            %l1 = extractvalue { i64, i64 } %loaded, 1
+            %by_loaded = getelementptr i8, ptr %a, i64 %l1
+            %pointers = call { ptr, i64 } asm "mov.b64 \$0, \$2; mov.b64 \$1, \$2;", "=l,=l,l"(i64 5)
+            %p1 = extractvalue { ptr, i64 } %pointers, 1
+            %by_pointers = getelementptr i8, ptr %a, i64 %p1
+            """) do of, _, pointers, named
+        @test of("by_quotient") == [A]
+        @test of("by_address") == of("by_loaded") == of("by_pointers") == :unknown
+    end
     # whatever isn't known may reach any memory
     for text in ("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [\$0], [\$1, {0, 0, 0}], [\$0];",
                  "discard.global.L2 [\$0], 128;", "prefetch.global.L2 [\$0];", "st.f32 [\$0], 1.0;",
