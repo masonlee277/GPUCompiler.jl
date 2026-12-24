@@ -371,6 +371,16 @@ end
             @test of("by_entry") == (known ? [A] : :unknown)
         end
     end
+    # (a result that begins as the address stays it, if the load doesn't happen)
+    traced("""
+            %b_address = add i64 %b, 0
+            %maybe = call i64 asm "@\$2 ld.global.u64 \$0, [\$1];", "=l,l,b,0"(i64 %b_address, i1 false, i64 %b_address)
+            %by_maybe = getelementptr i8, ptr %a, i64 %maybe
+            %really = call i64 asm "@\$2 ld.global.u64 \$0, [\$1];", "=l,l,b"(i64 %b_address, i1 false)
+            %by_really = getelementptr i8, ptr %a, i64 %really
+            """) do of, _, pointers, named
+        @test of("by_maybe") == :unknown && of("by_really") == [A]
+    end
     # A vector of constants holds no address, unless one of them is made of one
     for (constant, known) in ("<float 2.0, float 3.0>" => true, "<float 2.0, float 2.0>" => true, "poison" => true, "<float 2.0, float poison>" => true,
                               "<float 2.0, float bitcast (i32 ptrtoint (ptr @other to i32) to float)>" => false)

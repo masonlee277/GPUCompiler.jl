@@ -396,11 +396,15 @@ function is_made_of_addresses(pointers::ArgumentPointers, index::LLVM.Value)
     return false
 end
 
-# Is this assembly that does nothing but load from the memory of arrays? Then none of its results is an address that it was given.
+# Is this assembly that does nothing but load from the memory of arrays? Then none of its results is an address that it was
+# given, unless a result begins as one of the operands (a constraint that is a number), and the load doesn't happen.
 function only_loads_from_arrays(assembly::LLVM.Value)
     assembly isa LLVM.InlineAsm || return false
     found = read_assembly(assembly)
-    return found !== nothing && !isempty(first(found)) && all(statement -> occursin(r"^ld\.global\.", opcode_in(statement)), first(found))
+    found === nothing && return false
+    statements, constraints = found
+    return !isempty(statements) && all(statement -> occursin(r"^ld\.global\.", opcode_in(statement)), statements) &&
+           !any(constraint -> occursin(r"^\d+$", constraint), eachsplit(constraints, ','))
 end
 
 only_numbers(T::LLVMType) = T isa LLVM.StructType && all(field -> field isa Union{LLVM.IntegerType,LLVM.FloatingPointType}, T.elements)
