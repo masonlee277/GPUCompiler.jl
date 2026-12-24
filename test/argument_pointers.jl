@@ -319,6 +319,22 @@ end
     @test accesses("// a note about st.global.b32 [x]\\0Anop_that_nobody_knows;", "l,l") == "assembly with nop_that_nobody_knows"
     @test accesses("mov.b64 \$0, \$1;", "=l,l,l"; result="i64", name="x") == []
     @test accesses("exit;", "l,l") == []
+    # a division behind a branch, with a place to jump to, and a store behind one
+    @test accesses("@!\$0 bra \$\$L_beside_\${:uid};\\0Adiv.rn.f32 \$1, \$1, \$1;\\0A\$\$L_beside_\${:uid}:", "l,l") == []
+    @test accesses("bra \$\$L_\${:uid}; \$\$L_\${:uid}: st.global.b32 [\$0], 1;", "l,l") == [(from(B), false, true)]
+    # a branch makes nothing else harmless: all of the text is read
+    for beside in ("st.global.f32 [%rd1], 1.0;", "ld.f32 %f1, [\$0];", "call (r), f, (\$0);", "atom.add.u32 %r1, [\$0], 1;", "ld.param.u64 %rd1, [kernel_param_0];")
+        text = "@!\$1 bra \$\$L_\${:uid};\\0Adiv.rn.f32 %f2, %f2, %f2;\\0A$beside\\0A\$\$L_\${:uid}:"
+        @test accesses(text, "l,l") isa String || startswith(beside, "ld.param")
+        @test accesses(replace(text, "bra" => "brx.idx"), "l,l") isa String
+    end
+    # (what a kernel loads from its parameters is no array, but the result of such assembly isn't a number either)
+    traced("""
+            %x = call i64 asm "bra \$\$L_\${:uid}; \$\$L_\${:uid}: ld.param.u64 \$0, [kernel_param_0];", "=l"()
+            %by_x = getelementptr i8, ptr %a, i64 %x
+            """) do of, _, pointers, named
+        @test of("by_x") == :unknown
+    end
     # whatever isn't known may reach any memory
     for text in ("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [\$0], [\$1, {0, 0, 0}], [\$0];",
                  "discard.global.L2 [\$0], 128;", "prefetch.global.L2 [\$0];", "st.f32 [\$0], 1.0;",
