@@ -2991,6 +2991,35 @@ end
         @test st_raw[:pairs_packed] == 0
         LLVM.verify(m_raw2); dispose(m_raw2)
 
+        # 6b'. Two stores behind a long calculation stay where they are: behind the address of the second one, and behind a load of
+        # the place that the first one writes. (The step inserts instructions, and compared places from before and after that)
+        steps = join("""
+              %x$(n + 1) = $(isodd(n) ? "fmul" : "fadd") float %x$n, $(isodd(n) ? "%a" : "%x1")
+              %y$(n + 1) = $(isodd(n) ? "fmul" : "fadd") float %y$n, $(isodd(n) ? "%b" : "%y1")
+            """ for n in 1:12)
+        for (before, between, result) in (("", "%q = getelementptr float, float* %p2, i64 %i", "0.0"),
+                                          ("%q = getelementptr float, float* %p2, i64 %i\n%old = load float, float* %p, align 4", "", "%old"))
+            m_places = parse(LLVM.Module, """
+            define float @k_places(float* noalias %p1, float* noalias %p2, float %a, float %b, i64 %i) {
+            entry:
+              %p = getelementptr float, float* %p1, i64 %i
+              %x1 = fadd float %a, 1.0
+              %y1 = fadd float %b, 1.0
+              $steps
+              $before
+              store float %x13, float* %p, align 4
+              $between
+              store float %y13, float* %q, align 4
+              ret float $result
+            }
+            """)
+            @test GPUCompiler.DualScalarSLP.dual_scalar_pack!(m_places)[:pairs_packed] > 10
+            LLVM.verify(m_places)
+            order = [inst for inst in only(LLVM.blocks(m_places.functions["k_places"])).instructions if inst isa Union{LLVM.LoadInst, LLVM.StoreInst}]
+            @test length(order) == (result == "%old" ? 3 : 2) && (result != "%old" || first(order) isa LLVM.LoadInst)
+            dispose(m_places)
+        end
+
         # 6c. merge_twin_predicate_diamonds! rejects d1.side store (RAW) & conditional side load hoisting
         ir_diam = """
         define void @k_diam(i1 %c, float* %p, float* %q) {
