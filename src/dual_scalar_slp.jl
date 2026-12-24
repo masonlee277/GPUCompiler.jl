@@ -158,7 +158,8 @@ function merge_twin_predicate_diamonds!(fn::LLVM.Function)
                         cur = cd.merge
                     else
                         t = LLVM.terminator(cur)
-                        if t isa LLVM.BrInst && !LLVM.isconditional(t)
+                        # The next block may have no other way in. Otherwise it can be the start of a loop, and the second diamond runs in each round
+                        if t isa LLVM.BrInst && !LLVM.isconditional(t) && length(collect(LLVM.predecessors(LLVM.successors(t)[1]))) == 1
                             cur = LLVM.successors(t)[1]
                         else
                             ok = false; break
