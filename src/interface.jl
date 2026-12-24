@@ -748,6 +748,10 @@ kernel_argument_reach(@nospecialize(job::CompilerJob)) = nothing
 # Like the reach, this needs to be part of the job's params.
 kernel_argument_small_integers(@nospecialize(job::CompilerJob)) = nothing
 
+# The 64-bit integers in the kernel's arguments whose values are known, as a vector of `(arg, offset, value)` tuples
+# that locate them in the same way. This needs to be part of the job's params, too.
+kernel_argument_constants(@nospecialize(job::CompilerJob)) = nothing
+
 # The machine code that the assembler of the back-end makes of `asm`, as text, or `nothing` if there
 # is no assembler. In front of the instructions that belong to a line of `asm` is a comment,
 # `//## File "...", line 1`. (It is called while a kernel is compiled, but without the lock of the
