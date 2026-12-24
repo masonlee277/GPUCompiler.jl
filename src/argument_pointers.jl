@@ -88,8 +88,9 @@ function ArgumentPointers(datalayout::LLVM.DataLayout, parameters::Parameters, f
         push!(get!(calls, inst.called_operand, LLVM.CallBase[]), inst)
         inst.called_operand in functions || push!(functions, inst.called_operand)
     end
-    # (who has the address of a function, also after a cast, may call it with anything)
-    filter!(((g, _),) -> all(use -> is_direct_call(use.user, g), g.uses), calls)
+    # (who has the address of a function, also after a cast, may call it with anything. And so may a function that is only
+    # called by its address: its calls aren't among these)
+    filter!(((g, counted),) -> all(use -> use.user in counted && is_direct_call(use.user, g), g.uses), calls)
     pointers = ArgumentPointers(datalayout, parameters, functions, calls, Set{LLVM.Argument}(), Dict{FieldOf,Origins}(), FieldOf[])
     # (a kernel that is used in its own module may be called there with anything)
     for (parameter, (_, _, by_reference)) in parameters
@@ -336,7 +337,8 @@ function is_made_of_addresses(pointers::ArgumentPointers, index::LLVM.Value)
         push!(seen, (value, path))
         if value isa Union{LLVM.ConstantInt,LLVM.ConstantFP,LLVM.UndefValue,LLVM.ICmpInst,LLVM.FCmpInst} ||
            value isa LLVM.Constant && LLVM.isnull(value)
-            # (a comparison can't tell a distance)
+            # (A comparison can't tell a distance. That a choice or a branch depends on a bit of an address isn't looked at
+            # either. No compiler puts an address together from such bits, but that is an assumption)
             continue
         elseif value isa Union{LLVM.LoadInst,LLVM.AtomicRMWInst,LLVM.AtomicCmpXchgInst}
             place = constant_place(pointers, value.operands[1])
