@@ -311,6 +311,11 @@ end
 # may the back-end and `ptxas` choose products to fuse?
 contracts_products(target::PTXCompilerTarget) = target.fma_contraction && !target.fuse_products
 
+# With fewer registers more threads run at the same time, and what doesn't fit goes to the stack. So many bytes of it for each
+# thread do no harm that anybody has seen, which is what passes and back-ends go by that weigh the one against the other. (Of
+# two forms of a kernel on an H100, the one with 8 bytes more and 8 % fewer instructions took 2 % less time.)
+const FEW_BYTES_ON_THE_STACK = 16
+
 const ptx_intrinsics = ("vprintf", "__assertfail", "malloc", "free")
 isintrinsic(@nospecialize(job::CompilerJob{PTXCompilerTarget}), fn::String) =
     in(fn, ptx_intrinsics) ||
