@@ -356,6 +356,21 @@ end
         @test of("by_quotient") == [A]
         @test of("by_address") == of("by_loaded") == of("by_pointers") == :unknown
     end
+    # What assembly loads from an array is data, like with any other load. An entry of a table can say where to look in the next one
+    for (text, known) in ("ld.global.nc.L2::cache_hint.v2.b64 {\$0, \$1}, [\$2], \$3;" => true, "ld.global.v2.u64 {\$0, \$1}, [\$2];" => true,
+                          "ld.global.u64 \$0, [\$2]; mov.b64 \$1, \$2;" => false, "ld.global.u64 \$0, [\$2]; ld.shared.u64 \$1, [\$3];" => false,
+                          "ld.v2.u64 {\$0, \$1}, [\$2];" => false, "ld.shared.v2.u64 {\$0, \$1}, [\$2];" => false, "ld.param.v2.b64 {\$0, \$1}, [kernel_param_0];" => false)
+        traced("""
+                %row = call { i64, i64 } asm "$text", "=l,=l,l,l"(ptr %a, i64 1)
+                %e1 = extractvalue { i64, i64 } %row, 1
+                %f = sitofp i64 %e1 to float
+                %g = fmul float %f, 3.0
+                %i = fptosi float %g to i64
+                %by_entry = getelementptr i8, ptr %a, i64 %i
+                """) do of, _, pointers, named
+            @test of("by_entry") == (known ? [A] : :unknown)
+        end
+    end
     # A vector of constants holds no address, unless one of them is made of one
     for (constant, known) in ("<float 2.0, float 3.0>" => true, "<float 2.0, float 2.0>" => true, "poison" => true, "<float 2.0, float poison>" => true,
                               "<float 2.0, float bitcast (i32 ptrtoint (ptr @other to i32) to float)>" => false)
