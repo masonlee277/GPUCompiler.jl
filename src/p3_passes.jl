@@ -173,7 +173,7 @@ function emit_1mufu_cbrt!(builder::LLVM.IRBuilder, x::LLVM.Value, f32, i32,
 end
 
 function apply_transcendental_diet_pre_opt!(mod::LLVM.Module, tier::Symbol; ftz::Bool=false,
-                                            functions=LLVM.functions(mod))
+                                            functions=LLVM.functions(mod), only=Returns(true))
     tier === :none && return (n_trans=0, n_pow_exact=0)
 
     f32 = LLVM.FloatType()
@@ -197,7 +197,7 @@ function apply_transcendental_diet_pre_opt!(mod::LLVM.Module, tier::Symbol; ftz:
             # Never rewrite inside libdevice math implementations themselves!
             startswith(LLVM.name(f), "__nv_") && continue
             for bb in LLVM.blocks(f), inst in collect(LLVM.instructions(bb))
-                inst isa LLVM.CallInst || continue
+                inst isa LLVM.CallInst && only(inst) || continue
                 op = LLVM.called_operand(inst)
                 op isa LLVM.Function || continue
                 nm = LLVM.name(op)
