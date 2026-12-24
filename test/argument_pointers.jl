@@ -59,8 +59,8 @@ end
             %b_pointer = inttoptr i64 %b to ptr
             %b_element = getelementptr float, ptr %b_pointer, i64 %n
             %b_address = ptrtoint ptr %b_element to i64
-            %count = atomicrmw add ptr %a, i64 1 monotonic
             %array = addrspacecast ptr %a to ptr addrspace(1)
+            %count = atomicrmw add ptr addrspace(1) %array, i64 1 monotonic
             %number = load i64, ptr addrspace(1) %array
             %from_anywhere = load i64, ptr %a
             %by_count = getelementptr float, ptr %a, i64 %count
