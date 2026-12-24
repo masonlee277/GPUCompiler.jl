@@ -447,47 +447,22 @@ function _is_isomorphic_pair(a::LLVM.Value, b::LLVM.Value)
     return false
 end
 
-function _inst_order_map(fn::LLVM.Function)
-    bb_ord = Dict{LLVM.BasicBlock, Int}()
-    inst_ord = Dict{LLVM.Instruction, Tuple{Int, Int}}()
-    for (bi, bb) in enumerate(_rpo_blocks(fn))
-        bb_ord[bb] = bi
-        for (ii, inst) in enumerate(LLVM.instructions(bb))
-            inst_ord[inst] = (bi, ii)
-        end
-    end
-    return bb_ord, inst_ord
-end
+# The blocks by their order in a walk through the function
+_block_order(fn::LLVM.Function) = Dict{LLVM.BasicBlock, Int}(bb => n for (n, bb) in enumerate(_rpo_blocks(fn)))
 
-function _val_ord(v::LLVM.Value, bb_ord, inst_ord)
-    if v isa LLVM.Instruction
-        if haskey(inst_ord, v)
-            return inst_ord[v]
-        end
-        pbb = LLVM.parent(v)
-        bi = get(bb_ord, pbb, 0)
-        ii = 0
-        for ins in LLVM.instructions(pbb)
-            ii += 1
-            ins == v && return (bi, ii)
-        end
-        return (bi, ii + 1)
+# The one of these values that stands last. Their places are those of now, as instructions are inserted all the time: a
+# list of places from before says that a new instruction stands behind others that it stands in front of.
+function _latest_inst(vals, bb_ord)
+    insts = LLVM.Instruction[v for v in vals if v isa LLVM.Instruction]
+    isempty(insts) && return nothing
+    last_block = argmax(bb -> get(bb_ord, bb, 0), map(LLVM.parent, insts))
+    here = filter(inst -> LLVM.parent(inst) == last_block, insts)
+    latest = first(here)
+    length(here) == 1 && return latest
+    for inst in LLVM.instructions(last_block)
+        inst in here && (latest = inst)
     end
-    return (0, 0)
-end
-
-function _latest_inst(vals, bb_ord, inst_ord)
-    best = nothing
-    best_ord = (-1, -1)
-    for v in vals
-        v isa LLVM.Instruction || continue
-        o = _val_ord(v, bb_ord, inst_ord)
-        if o > best_ord
-            best_ord = o
-            best = v
-        end
-    end
-    return best
+    return latest
 end
 
 function _ensure_v2_intrinsic(mod::LLVM.Module, name::String, nargs::Int)
@@ -523,7 +498,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
         end
         isempty(roots) && continue
 
-        bb_ord, inst_ord = _inst_order_map(fn)
+        bb_ord = _block_order(fn)
         memo = Dict{Tuple{LLVM.Value, LLVM.Value}, LLVM.Value}()
         splat_memo = Dict{Tuple{LLVM.BasicBlock, LLVM.Value}, LLVM.Value}()
         in_progress = Set{Tuple{LLVM.Value, LLVM.Value}}()
@@ -571,7 +546,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                 return LLVM.ConstantVector([a, b])
             end
             stats[:leaves] += 1
-            anchor = _latest_inst((a, b), bb_ord, inst_ord)
+            anchor = _latest_inst((a, b), bb_ord)
             return LLVM.@dispose builder = LLVM.IRBuilder() begin
                 if anchor !== nothing
                     pos_after!(builder, anchor, target_bb)
@@ -617,7 +592,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
             end
 
             push!(in_progress, key)
-            anchor = _latest_inst((a, b), bb_ord, inst_ord)
+            anchor = _latest_inst((a, b), bb_ord)
             bb = LLVM.parent(anchor)
             oa = LLVM.opcode(a)
             res = nothing
@@ -647,7 +622,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                                             LLVM.operands(b)[1], LLVM.operands(b)[2])
                 v1 = pack_pair(a1, b1, bb)
                 v2 = pack_pair(a2, b2, bb)
-                anc = _latest_inst((anchor, v1, v2), bb_ord, inst_ord)
+                anc = _latest_inst((anchor, v1, v2), bb_ord)
                 res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                     pos_after!(builder, anc, bb)
                     LLVM.fadd!(builder, v1, v2, "v2add")
@@ -656,7 +631,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
             elseif oa == LLVM.API.LLVMFSub
                 v1 = pack_pair(LLVM.operands(a)[1], LLVM.operands(b)[1], bb)
                 v2 = pack_pair(LLVM.operands(a)[2], LLVM.operands(b)[2], bb)
-                anc = _latest_inst((anchor, v1, v2), bb_ord, inst_ord)
+                anc = _latest_inst((anchor, v1, v2), bb_ord)
                 res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                     pos_after!(builder, anc, bb)
                     LLVM.fsub!(builder, v1, v2, "v2sub")
@@ -667,7 +642,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                                             LLVM.operands(b)[1], LLVM.operands(b)[2])
                 v1 = pack_pair(a1, b1, bb)
                 v2 = pack_pair(a2, b2, bb)
-                anc = _latest_inst((anchor, v1, v2), bb_ord, inst_ord)
+                anc = _latest_inst((anchor, v1, v2), bb_ord)
                 res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                     pos_after!(builder, anc, bb)
                     LLVM.fmul!(builder, v1, v2, "v2mul")
@@ -675,7 +650,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                 stats[:fmul] += 1; stats[:pairs_packed] += 1
             elseif oa == LLVM.API.LLVMFNeg
                 v1 = pack_pair(LLVM.operands(a)[1], LLVM.operands(b)[1], bb)
-                anc = _latest_inst((anchor, v1), bb_ord, inst_ord)
+                anc = _latest_inst((anchor, v1), bb_ord)
                 res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                     pos_after!(builder, anc, bb)
                     LLVM.fneg!(builder, v1, "v2neg")
@@ -688,7 +663,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                     cond = LLVM.operands(a)[1]
                     vt = pack_pair(LLVM.operands(a)[2], LLVM.operands(b)[2], bb)
                     vf = pack_pair(LLVM.operands(a)[3], LLVM.operands(b)[3], bb)
-                    anc = _latest_inst((anchor, cond, vt, vf), bb_ord, inst_ord)
+                    anc = _latest_inst((anchor, cond, vt, vf), bb_ord)
                     res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                         pos_after!(builder, anc, bb)
                         LLVM.select!(builder, cond, vt, vf, "v2sel")
@@ -706,7 +681,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                     intr_nm = nm == "llvm.fmuladd.f32" ? "llvm.fmuladd.v2f32" : "llvm.fma.v2f32"
                     fintr = _ensure_v2_intrinsic(mod, intr_nm, 3)
                     ft = LLVM.function_type(fintr)
-                    anc = _latest_inst((anchor, v1, v2, v3), bb_ord, inst_ord)
+                    anc = _latest_inst((anchor, v1, v2, v3), bb_ord)
                     res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                         pos_after!(builder, anc, bb)
                         LLVM.call!(builder, ft, fintr, [v1, v2, v3], "v2fma")
@@ -716,7 +691,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                     v1 = pack_pair(LLVM.operands(a)[1], LLVM.operands(b)[1], bb)
                     fintr = _ensure_v2_intrinsic(mod, "llvm.fabs.v2f32", 1)
                     ft = LLVM.function_type(fintr)
-                    anc = _latest_inst((anchor, v1), bb_ord, inst_ord)
+                    anc = _latest_inst((anchor, v1), bb_ord)
                     res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                         pos_after!(builder, anc, bb)
                         LLVM.call!(builder, ft, fintr, [v1], "v2abs")
@@ -728,7 +703,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                     vnm = replace(nm, ".f32" => ".v2f32")
                     fintr = _ensure_v2_intrinsic(mod, vnm, 2)
                     ft = LLVM.function_type(fintr)
-                    anc = _latest_inst((anchor, v1, v2), bb_ord, inst_ord)
+                    anc = _latest_inst((anchor, v1, v2), bb_ord)
                     res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                         pos_after!(builder, anc, bb)
                         LLVM.call!(builder, ft, fintr, [v1, v2], "v2mm")
@@ -738,7 +713,7 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
                     vin = pack_pair(LLVM.operands(a)[1], LLVM.operands(b)[1], bb)
                     f_rcp = LLVM.called_operand(a)
                     ft_rcp = LLVM.function_type(f_rcp)
-                    anc = _latest_inst((anchor, vin), bb_ord, inst_ord)
+                    anc = _latest_inst((anchor, vin), bb_ord)
                     res = LLVM.@dispose builder = LLVM.IRBuilder() begin
                         pos_after!(builder, anc, bb)
                         e0 = LLVM.extract_element!(builder, vin, LLVM.ConstantInt(i32, 0))
@@ -766,25 +741,17 @@ function dual_scalar_pack!(mod::LLVM.Module; pack_selects::Bool=true, pack_phis:
             v2 = LLVM.operands(s2)[1]
             bb = LLVM.parent(s2)
             vpair = pack_pair(v1, v2, bb)
+            # The pair stands behind the values that it takes the place of, and so in front of both stores. If it doesn't, they stay
+            # as they are: a store may not pass what stands between without a question.
+            _latest_inst((vpair, s2), bb_ord) == s2 || continue
             LLVM.@dispose builder = LLVM.IRBuilder() begin
-                # Ensure extracts dominate both stores and are dominated by vpair
-                if vpair isa LLVM.Instruction && LLVM.parent(vpair) == bb &&
-                   _val_ord(vpair, bb_ord, inst_ord) > _val_ord(s2, bb_ord, inst_ord)
-                    pos_after!(builder, vpair, bb)
-                    e0 = LLVM.extract_element!(builder, vpair, LLVM.ConstantInt(i32, 0))
-                    e1 = LLVM.extract_element!(builder, vpair, LLVM.ConstantInt(i32, 1))
-                    LLVM.operands(s1)[1] = e0
-                    LLVM.operands(s2)[1] = e1
-                    LLVM.move!(s1, LLVM.after(e1))
-                    LLVM.move!(s2, LLVM.after(s1))
-                else
-                    LLVM.position!(builder, LLVM.before(s2))
-                    e0 = LLVM.extract_element!(builder, vpair, LLVM.ConstantInt(i32, 0))
-                    e1 = LLVM.extract_element!(builder, vpair, LLVM.ConstantInt(i32, 1))
-                    LLVM.operands(s1)[1] = e0
-                    LLVM.operands(s2)[1] = e1
-                    LLVM.move!(s1, LLVM.before(s2))
-                end
+                LLVM.position!(builder, LLVM.before(s2))
+                e0 = LLVM.extract_element!(builder, vpair, LLVM.ConstantInt(i32, 0))
+                e1 = LLVM.extract_element!(builder, vpair, LLVM.ConstantInt(i32, 1))
+                LLVM.operands(s1)[1] = e0
+                LLVM.operands(s2)[1] = e1
+                # (`_stores_safe_to_pair` has asked everything that stands between the two)
+                LLVM.move!(s1, LLVM.before(s2))
             end
         end
 

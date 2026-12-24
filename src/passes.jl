@@ -79,6 +79,7 @@ function run_passes!(@nospecialize(job::CompilerJob), mod::LLVM.Module, entry::L
             "off"
         else
             reason = run_pass!(registered, job, mod, entry)
+            verify_behind("the pass $(pass.name)", mod)
             reason isa String ? reason : "ran"
         end
         push!(outcomes, pass.name => outcome)

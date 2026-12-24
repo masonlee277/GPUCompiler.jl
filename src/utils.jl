@@ -35,9 +35,23 @@ end
 
 ## debug verification
 
+# In a debug build of Julia, with `julia -g2`, in CI, and with `GPUCOMPILER_VERIFY=true`
 should_verify() = ccall(:jl_is_debugbuild, Cint, ()) == 1 ||
                   Base.JLOptions().debug_level >= 2 ||
-                  something(tryparse(Bool, get(ENV, "CI", "false")), true)
+                  any(name -> something(tryparse(Bool, get(ENV, name, "false")), true), ("CI", "GPUCOMPILER_VERIFY"))
+
+# Checks the module behind a step of the compiler, and says which step it was. Not only at the end: a later step can clear away
+# the invalid code that an earlier one has left, and then nobody learns of it.
+function verify_behind(step::String, mod::LLVM.Module)
+    should_verify() || return
+    try
+        verify(mod)
+    catch err
+        err isa LLVMException || rethrow()
+        error("$step has left invalid code: $(sprint(showerror, err))")
+    end
+    return
+end
 
 isdebug(group, mod=GPUCompiler) =
     Base.CoreLogging.current_logger_for_env(Base.CoreLogging.Debug, group, mod) !== nothing

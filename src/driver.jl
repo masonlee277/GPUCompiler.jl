@@ -707,6 +707,7 @@ end
                 exception_sites = take_exception_sites!(ir)
             end
 
+            verify_behind("finish_ir!", ir)
             passes = run_passes!(job, ir, entry)
             for (job′, fn′) in entrypoints
                 job′.config.kernel || continue

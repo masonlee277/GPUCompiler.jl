@@ -24,7 +24,7 @@ end
 GPUCompiler.freeze!(PassBackend.world)
 
 module PassPackage
-    using GPUCompiler, LLVM, LLVM.IR
+    using GPUCompiler, LLVM, LLVM.IR, LLVM.Build
     using GPUCompiler: KernelPass
 
     # the passes that ran, each with its entry function and whether the module was optimized
@@ -36,6 +36,24 @@ module PassPackage
             return result
         end
         return KernelPass(name, note!; kwargs...)
+    end
+
+    # leaves a store in front of the value that it stores, and the other one clears that away
+    store_of(entry) = only(inst for bb in entry.blocks for inst in bb.instructions if inst isa LLVM.StoreInst)
+    function disorder!(job, mod, entry)
+        store = store_of(entry)
+        @dispose builder=IRBuilder() begin
+            position!(builder, LLVM.after(store))
+            store.operands[1] = load!(builder, store.operands[1].value_type, store.operands[2])
+        end
+        return
+    end
+    function tidy!(job, mod, entry)
+        store = store_of(entry)
+        late = store.operands[1]
+        store.operands[1] = ConstantInt(late.value_type, 2)
+        LLVM.erase!(late)
+        return
     end
 end
 
@@ -86,6 +104,15 @@ names_on() = PassBackend.config().passes
         register!(pass("first"), pass("optional"; on=false), pass("last"))
     end
     @test names_on() == "optional,last"
+
+    # invalid code is found behind the pass that leaves it, also if a later one clears it away
+    register!(GPUCompiler.KernelPass("disorder", PassPackage.disorder!), GPUCompiler.KernelPass("tidy", PassPackage.tidy!))
+    withenv("GPUCOMPILER_VERIFY" => "true") do
+        @test_throws "the pass disorder has left invalid code" outcomes()
+    end
+    withenv("GPUCOMPILER_VERIFY" => nothing, "CI" => nothing) do
+        GPUCompiler.should_verify() || @test last.(outcomes()) == ["ran", "ran"]
+    end
 
     register!()
     @test names_on() == ""

@@ -647,9 +647,12 @@ function finish_ir!(@nospecialize(job::CompilerJob{PTXCompilerTarget}), mod::LLV
 
     # Stage 4: transcendental diet + shared-divisor recip + approximate divisions + dual-scalar SLP
     lower_math!(mod, target)
+    verify_behind("lower_math!", mod)
     if target.dual_scalar_slp
         DualScalarSLP.merge_twin_predicate_diamonds!(entry)
+        verify_behind("merge_twin_predicate_diamonds!", mod)
         DualScalarSLP.dual_scalar_pack!(mod; pack_selects=true, pack_phis=true)
+        verify_behind("dual_scalar_pack!", mod)
     end
 
     # Stage 5: skip the warps without work
