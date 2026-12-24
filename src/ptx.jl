@@ -115,6 +115,10 @@ Base.@kwdef struct PTXCompilerTarget <: AbstractCompilerTarget
     #   dual_scalar_slp: true enables twin-diamond merge + isomorphic <2 x float> packing
     #   sparse_warp:     :none | :bitmask_1bit | :bytemask_1byte | :column_1bit
     math_diet::Symbol = :none
+
+    # what the accuracies are that calculations name (`with_accuracy`), `name => MathOptions` for each. `()`: the
+    # options of the kernel hold for all of it. `nothing`: not known, and an error if there are such calculations
+    accuracies::Union{Nothing,Tuple{Vararg{Pair{Symbol,<:Any}}}} = nothing
     cold_outline::Symbol = :none
     dual_scalar_slp::Bool = false
     sparse_warp::Symbol = :none
@@ -157,6 +161,7 @@ function Base.hash(target::PTXCompilerTarget, h::UInt)
     h = hash(target.target_aware_tm, h)
     h = hash(target.llvmgpu_mid_o3, h)
     h = hash(target.math_diet, h)
+    h = hash(target.accuracies, h)
     h = hash(target.cold_outline, h)
     h = hash(target.dual_scalar_slp, h)
     h = hash(target.sparse_warp, h)
@@ -557,7 +562,13 @@ function finish_linked_module!(@nospecialize(job::CompilerJob{PTXCompilerTarget}
     if job.config.target.fastmath
         apply_fastmath!(mod)
     end
-    separate_parts!(mod, MathOptions(job.config.target); job.config.target.ftz)
+    named = job.config.target.accuracies
+    if named !== ()
+        # (also if a method has changed since, and names another one)
+        needed = accuracies_needed(mod)
+        needed === nothing || named !== nothing && issubset(needed.names, map(first, named)) || throw(needed)
+    end
+    separate_parts!(mod, MathOptions(job.config.target); job.config.target.ftz, named=something(named, ()))
     # Pre-opt transcendental diet (before libdevice bodies are inlined by `optimize!`)
     if job.config.target.math_diet !== :none
         apply_transcendental_diet_pre_opt!(mod, job.config.target.math_diet;
