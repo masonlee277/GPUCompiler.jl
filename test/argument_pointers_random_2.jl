@@ -258,7 +258,7 @@ end
     AS[], OUTSIDE[] = as, outside
     (; known, wrong, failed) = main(200, seed)
     @test wrong == failed == 0
-    @test known > 150
+    @test known > 100
 end
 
 end

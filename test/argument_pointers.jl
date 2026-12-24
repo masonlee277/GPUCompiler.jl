@@ -108,6 +108,9 @@ end
             %b_pointer = inttoptr i64 %b to ptr
             %one_of_two = select i1 %odd, ptr %a, ptr %b_pointer
             %a_or_null = select i1 %odd, ptr %a, ptr null
+            %from_null = getelementptr i8, ptr null, i64 %n
+            %a_or_from_null = select i1 %odd, ptr %a, ptr %from_null
+            %further_or_null = getelementptr i8, ptr %a_or_null, i64 %n
             %a_or_undef = select i1 %odd, ptr %a, ptr undef
             %a_or_constant = select i1 %odd, i64 %a_int, i64 140001234567168
             %n_pointer = inttoptr i64 %n to ptr
@@ -130,8 +133,9 @@ end
             """) do of, _, pointers, named
         @test of("one_of_two") == of("p") == of("q") == of("q_element") == [A, B]
         @test of("up") == of("further") == [A]
-        # (null is no array, but `undef` may be any)
+        # (null is no array, but `undef` may be any, and what is made from null, too)
         @test of("a_or_null") == [A] && of("a_or_undef") == :unknown
+        @test of("from_null") == of("a_or_from_null") == of("further_or_null") == :unknown
         @test of("a_or_constant") == of("a_or_number") == of("a_or_loaded") == of("loaded") == of("lost") == :unknown
         @test pointer_origin(pointers, named["q"]) === nothing
     end
@@ -153,8 +157,8 @@ end
             """) do of, _, pointers, named
         @test of("any") == of("half") == of("second") == of("n_again") == :unknown
         @test of("c") == [C]
-        # (an index from anywhere in the arguments may be an address, and so may one out of a struct that has addresses)
-        @test of("by_size") == of("by_n") == :unknown
+        # (an index from anywhere in the arguments may be an address, but one from a certain field isn't)
+        @test of("by_size") == :unknown && of("by_n") == [A]
     end
 end
 
@@ -252,6 +256,38 @@ end
             %a_element = call ptr @element(ptr %a, i64 %b, ptr %args_b)
             """; others) do of, _, pointers, named
         @test of("element") == of("a_element") == :unknown
+    end
+end
+
+@testset "functions that others may call" begin
+    others = """
+        define internal ptr @element(ptr %array, i64 %index) {
+            %element = getelementptr float, ptr %array, i64 %index
+            ret ptr %element
+        }"""
+    # its address is in memory, or it is called with other types
+    for more in ("store ptr @element, ptr %a", "%x = call ptr @element(ptr %a, i32 0)", "%x = call ptr @element(ptr %a)")
+        traced("""
+            %a_element = call ptr @element(ptr %a, i64 %n)
+            $more
+            """; others) do of, _, pointers, named
+            @test of("element") == of("a_element") == :unknown
+        end
+    end
+end
+
+@testset "arguments that the kernel changes" begin
+    for change in ("store ptr %a, ptr %args_n", "%place = getelementptr ptr, ptr %args, i64 %n\nstore ptr %a, ptr %place", "call void @unknown(ptr %args)",
+                   "store ptr %args, ptr %a", "call void @llvm.memcpy.p0.p0.i64(ptr %args, ptr %a, i64 8, i1 false)")
+        traced(change) do of, _, pointers, named
+            @test of("a") == :unknown
+        end
+    end
+    traced("""
+            %copy = alloca [4 x ptr]
+            call void @llvm.memcpy.p0.p0.i64(ptr %copy, ptr %args, i64 32, i1 false)
+            """) do of, _, pointers, named
+        @test of("a") == [A]
     end
 end
 
