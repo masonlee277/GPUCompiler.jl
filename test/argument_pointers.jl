@@ -108,12 +108,27 @@ end
             %two = load <2 x i64>, ptr %args_b
             %second = extractelement <2 x i64> %two, i32 1
             %half = load i32, ptr %args_b
+            %place_c = getelementptr i8, ptr %args, i64 16
+            %both = load { ptr, i64 }, ptr %place_c
+            %c = extractvalue { ptr, i64 } %both, 0
+            %arrays = load { ptr, ptr }, ptr %args_b
+            %one = extractvalue { ptr, ptr } %arrays, 1
+            %x = sitofp i64 %n to float
+            %with_x = insertvalue { float, [1 x ptr] } zeroinitializer, float %x, 0
+            %with_a = insertvalue { float, [1 x ptr] } %with_x, ptr %a, 1, 0
+            %with_b = insertvalue { float, [1 x ptr] } %with_x, ptr %b_pointer, 1, 0
+            %filled = select i1 %odd, { float, [1 x ptr] } %with_a, { float, [1 x ptr] } %with_b
+            %a_or_b = extractvalue { float, [1 x ptr] } %filled, 1, 0
             """) do of, _, pointers, named
         @test of("one_of_two") == of("p") == of("q") == of("q_element") == [A, B]
         @test of("k") == of("next") == []
-        @test of("any") == [A, B, C]
+        # (there is a number behind the arrays, which may be an address)
+        @test of("any") == :unknown
         @test issubset([C], of("second")) && of("two") == [B, C]
         @test of("half") == [B]
+        # a struct with a number in it isn't only made of pointers. (Whole structs are rare: LLVM loads their fields)
+        @test of("both") == of("c") == :unknown && of("arrays") == of("one") == [B, C]
+        @test of("filled") == of("a_or_b") == [A, B]
         @test pointer_origin(pointers, named["q"]) === nothing
     end
 end
@@ -133,6 +148,12 @@ end
             %up = shl i64 %high_part, 32
             %whole = or i64 %up, %low_part
             %a_or_halves = select i1 %odd, i64 %a_int, i64 %whole
+            %a_or_constant = select i1 %odd, i64 %a_int, i64 140001234567168
+            %a_or_null = select i1 %odd, ptr %a, ptr null
+            %a_or_undef = select i1 %odd, i64 %a_int, i64 undef
+            %from_a = sub i64 %n, %a_int
+            %to_number = add i64 %a_int, %from_a
+            %constant_added = add i64 %a_int, 4096
             br label %loop
         loop:
             %p = phi i64 [ %a_int, %entry ], [ %whole, %loop ]
@@ -143,12 +164,16 @@ end
         done:
             """) do of, _, pointers, named
         @test of("a_or_number") == of("a_or_halves") == of("p") == :unknown
-        @test of("k") == of("next") == [] && of("moved") == [A]
+        @test of("k") == of("next") == [] && of("moved") == of("constant_added") == [A]
+        # a constant can be an address, too, but nothing isn't one
+        @test of("a_or_constant") == of("from_a") == of("to_number") == :unknown
+        @test of("a_or_null") == of("a_or_undef") == [A]
     end
 end
 
 @testset "addresses from memory" begin
     traced("""
+            %odd = trunc i64 %n to i1
             %other = load ptr, ptr %a
             %number = load i64, ptr %a
             %index = load i32, ptr %a
@@ -159,10 +184,12 @@ end
             %by_count = getelementptr float, ptr %a, i64 %count
             %small = trunc i64 %number to i32
             %scaled = shl i64 %number, 2
+            %address_of_48_bits = trunc i64 %number to i48
+            %widened = zext i48 %address_of_48_bits to i64
+            %a_or_48_bits = select i1 %odd, i64 %a_int, i64 %widened
             %sum = add i64 %a_int, %scaled
             %sum_pointer = inttoptr i64 %sum to ptr
             %from_number = inttoptr i64 %number to ptr
-            %odd = trunc i64 %n to i1
             %base_or_number = select i1 %odd, ptr %a, ptr %other
             %pair = load <2 x float>, ptr %a
             %bits = bitcast <2 x float> %pair to i64
@@ -175,7 +202,7 @@ end
         @test of("index") == of("wide") == of("small") == [] && of("indexed") == [A]
         # as an index a number can't leave the array, but in a sum it may be the way to another one
         @test of("by_number") == of("by_count") == [A]
-        @test of("scaled") == of("sum") == of("sum_pointer") == of("from_number") == of("base_or_number") == :unknown
+        @test of("scaled") == of("sum") == of("sum_pointer") == of("from_number") == of("base_or_number") == of("a_or_48_bits") == :unknown
         @test pointers_of(pointers, named["copied"]) == GPUCompiler.OWN_MEMORY
     end
 end
@@ -204,7 +231,8 @@ end
             %b_element = call ptr @element(ptr %b_pointer, i64 0, ptr %args)
             """; others) do of, _, pointers, named
         @test of("a_element") == of("b_element") == of("element") == [A, B]
-        @test of("c") == [A, B, C]
+        # (the second array of what each call hands over)
+        @test of("c") == [B, C]
     end
 end
 
@@ -231,12 +259,14 @@ end
     end
     @test accesses("st.global.L2::cache_hint.f32 [\$0], 1.0, \$1;", "l,l") == [(from(B), false, true)]
     @test accesses("ld.global.nc.L2::cache_hint.b32 \$0, [\$1], \$2;", "=r,l,l"; result="i32", name="x") == [(from(B), true, false)]
+    @test accesses("red.global.or.b32 [\$0], \$1;", "l,l") == accesses("atom.relaxed.gpu.global.add.u32 %r1, [\$0], 1;", "l,l") == [(from(B), true, true)]
     @test accesses("st.shared.b32 [\$0], 1;", "l,l") == []
     @test accesses("// a note about st.global.b32 [x]\\0Anop_that_nobody_knows;", "l,l") == "assembly with nop_that_nobody_knows"
     @test accesses("mov.b64 \$0, \$1;", "=l,l,l"; result="i64", name="x") == []
+    @test accesses("exit;", "l,l") == []
     # whatever isn't known may reach any memory
     for text in ("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [\$0], [\$1, {0, 0, 0}], [\$0];",
-                 "discard.global.L2 [\$0], 128;", "atom.global.add.u32 %r1, [\$0], 1;", "prefetch.global.L2 [\$0];", "st.f32 [\$0], 1.0;",
+                 "discard.global.L2 [\$0], 128;", "prefetch.global.L2 [\$0];", "st.f32 [\$0], 1.0;",
                  "mov.b64 %rd1, \$0; st.global.f32 [%rd1], 1.0;", "call (r), f, (\$0);")
         @test accesses(text, "l,l") isa String
     end

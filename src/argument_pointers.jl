@@ -43,6 +43,10 @@ end
 
 const Parameters = Dict{LLVM.Argument,Tuple{Int,Union{Nothing,Vector{Int}},Bool}}
 
+# An address in the memory of a parameter: that one, and the offsets that it may have, or `missing` if one isn't constant
+const ParameterAddress = Tuple{LLVM.Argument,Union{Missing,Vector{Int}}}
+const MOST_OFFSETS = 16
+
 struct ArgumentPointers
     datalayout::LLVM.DataLayout
     # the number of each parameter of the kernel, where it has pointers, and whether the code gets its address
@@ -51,7 +55,7 @@ struct ArgumentPointers
     functions::Vector{LLVM.Function}
     values::Dict{LLVM.Value,Union{Nothing,PointerSet}}
     # what these functions are called with, if that is an address in a parameter
-    addresses::Dict{LLVM.Argument,Union{Nothing,Tuple{LLVM.Argument,Union{Int,Missing}}}}
+    addresses::Dict{LLVM.Argument,Union{Nothing,ParameterAddress}}
 end
 
 ArgumentPointers(datalayout::LLVM.DataLayout, parameters::Parameters, f::LLVM.Function) =
@@ -100,6 +104,12 @@ function note!(pointers::ArgumentPointers, value::LLVM.Value, now)
     return !known || after !== before
 end
 
+function one_of_both(a, b)
+    (a === missing || b === missing) && return missing
+    offsets = sort!(union(a, b))
+    return length(offsets) <= MOST_OFFSETS ? offsets : missing
+end
+
 has_body(callee) = callee isa LLVM.Function && !isdeclaration(callee)
 
 function pass_arguments!(pointers::ArgumentPointers, call::LLVM.CallBase)
@@ -112,8 +122,7 @@ function pass_arguments!(pointers::ArgumentPointers, call::LLVM.CallBase)
         now = parameter_address(pointers, value)
         before = get(pointers.addresses, parameter, now)
         # (another place in the same parameter, or somewhere else)
-        after = isequal(before, now) ? now :
-                before === nothing || now === nothing || first(before) != first(now) ? nothing : (first(now), missing)
+        after = before === nothing || now === nothing || first(before) != first(now) ? nothing : (first(now), one_of_both(last(before), last(now)))
         changed |= !haskey(pointers.addresses, parameter) || !isequal(before, after)
         pointers.addresses[parameter] = after
     end
@@ -150,10 +159,8 @@ function known_pointers(pointers::ArgumentPointers, value::LLVM.Value, unseen=NO
     if value isa LLVM.Argument && !haskey(pointers.parameters, value)
         return get(pointers.values, value, nothing)
     elseif value isa LLVM.Argument
-        number, offsets, by_reference = pointers.parameters[value]
         # (the address of a parameter is only good for reading it, see `parameter_address`)
-        return by_reference || offsets === nothing ? nothing :
-               number_if_empty(PointerSet((number, at) for at in offsets), value.value_type)
+        return last(pointers.parameters[value]) ? nothing : loaded_pointers(pointers, (value, [0]), value.value_type)
     elseif value isa LLVM.GlobalVariable
         return value.value_type.addrspace in (3, 4, 5) || value.constant ? OWN_MEMORY : nothing
     elseif value isa LLVM.ConstantExpr
@@ -161,7 +168,8 @@ function known_pointers(pointers::ArgumentPointers, value::LLVM.Value, unseen=NO
     elseif value isa Union{LLVM.Function,LLVM.InlineAsm}
         return nothing
     elseif value isa LLVM.Constant
-        return NO_POINTER
+        # (zero, nothing and what isn't defined are no addresses. Any other number may be one)
+        return value isa Union{LLVM.UndefValue,LLVM.PoisonValue} || LLVM.isnull(value) ? NO_POINTER : number_if_empty(NO_POINTER, value.value_type)
     end
     return get(pointers.values, value, unseen)
 end
@@ -169,19 +177,18 @@ end
 union_of(sets) = any(isnothing, sets) ? nothing : reduce(union, sets; init=NO_POINTER)
 
 could_be_pointer(T::LLVMType) =
-    T isa LLVM.IntegerType ? T.width >= 8 * sizeof(Int) :
+    T isa LLVM.IntegerType ? T.width > 32 :         # (the upper bits of an address are zero, so it fits into fewer than 64)
     T isa Union{LLVM.VectorType,LLVM.ArrayType} ? could_be_pointer(T.element_type) :
     T isa LLVM.StructType ? any(could_be_pointer, T.elements) :
     !(T isa Union{LLVM.FloatingPointType,LLVM.VoidType})
 
-# an address in the memory of a parameter: that one, and the offset, or `missing` if it isn't constant
-function parameter_address(pointers::ArgumentPointers, address::LLVM.Value)
+function parameter_address(pointers::ArgumentPointers, address::LLVM.Value)::Union{Nothing,ParameterAddress}
     offset = 0
     while true
         if address isa LLVM.Argument
-            haskey(pointers.parameters, address) && return last(pointers.parameters[address]) ? (address, offset) : nothing
+            haskey(pointers.parameters, address) && return last(pointers.parameters[address]) ? (address, offset === missing ? missing : [offset]) : nothing
             given = get(pointers.addresses, address, nothing)
-            return given === nothing ? nothing : (first(given), last(given) + offset)
+            return given === nothing ? nothing : (first(given), offset === missing || last(given) === missing ? missing : last(given) .+ offset)
         elseif address isa LLVM.GetElementPtrInst
             constant = LLVM.constant_offset(address, pointers.datalayout)
             offset = constant === nothing ? missing : offset + Int(constant)
@@ -194,13 +201,35 @@ function parameter_address(pointers::ArgumentPointers, address::LLVM.Value)
     end
 end
 
-# the pointers that a load from a parameter may have loaded, also only half of them
-function loaded_pointers(pointers::ArgumentPointers, (parameter, offset), T::LLVMType)
+# the pointers that a load from a parameter may have loaded, also only half of them, and whether there are numbers beside them
+function loaded_pointers(pointers::ArgumentPointers, (parameter, places)::ParameterAddress, T::LLVMType)
     number, offsets, _ = pointers.parameters[parameter]
     offsets === nothing && return nothing
-    offset === missing && return PointerSet((number, at) for at in offsets)
+    # (anywhere in the parameter there may be numbers, too)
+    places === missing && return union(PLAIN_NUMBER, PointerSet((number, at) for at in offsets))
+    return union_of([loaded_pointers(pointers, number, offsets, place, T) for place in places])
+end
+
+function loaded_pointers(pointers::ArgumentPointers, number::Int, offsets::Vector{Int}, offset::Int, T::LLVMType)
     bytes = Int(LLVM.abi_size(pointers.datalayout, T))
-    return PointerSet((number, at) for at in offsets if at < offset + bytes && offset < at + sizeof(Int))
+    found = PointerSet((number, at) for at in offsets if at < offset + bytes && offset < at + sizeof(Int))
+    return all(in(offsets), address_places(pointers.datalayout, T, offset)) ? found : union(found, PLAIN_NUMBER)
+end
+
+# where a value of type `T` has room for an address, if it lies at `offset`
+address_places(dl::LLVM.DataLayout, T::LLVMType, offset::Int) = find_places!(Int[], dl, T, offset)
+function find_places!(places, dl, T::LLVMType, offset::Int)
+    if T isa LLVM.IntegerType
+        T.width > 32 && append!(places, offset .+ sizeof(Int) .* (0:cld(T.width, 8 * sizeof(Int))-1))
+    elseif T isa LLVM.PointerType
+        push!(places, offset)
+    elseif T isa Union{LLVM.VectorType,LLVM.ArrayType} && could_be_pointer(T.element_type)
+        stride = Int(LLVM.abi_size(dl, T.element_type))
+        foreach(i -> find_places!(places, dl, T.element_type, offset + i * stride), 0:Int(T.length)-1)
+    elseif T isa LLVM.StructType
+        foreach(((i, F),) -> find_places!(places, dl, F, offset + Int(last(aggregate_offset(dl, T, (i - 1,))))), enumerate(T.elements))
+    end
+    return places
 end
 
 number_if_empty(set, T::LLVMType) = set !== nothing && isempty(set) && could_be_pointer(T) ? PLAIN_NUMBER : set
@@ -212,8 +241,13 @@ function trace(pointers::ArgumentPointers, inst::LLVM.Instruction)
            inst isa LLVM.CallBase && has_body(inst.called_operand) ? returned_values(inst.called_operand) : nothing
     ready = ways === nothing ? all(value -> is_seen(pointers, value), inst.operands) :
             isempty(ways) || any(value -> is_seen(pointers, value), ways)
-    return ready ? number_if_empty(trace_step(pointers, inst), inst.value_type) : missing
+    ready || return missing
+    found = trace_step(pointers, inst)
+    return hands_on(inst) ? found : number_if_empty(found, inst.value_type)
 end
+
+hands_on(inst) = inst isa Union{LLVM.PHIInst,LLVM.SelectInst,LLVM.ExtractValueInst,LLVM.InsertValueInst,LLVM.ExtractElementInst,
+                                LLVM.InsertElementInst,LLVM.ShuffleVectorInst} || inst isa LLVM.CallBase && has_body(inst.called_operand)
 
 is_seen(pointers::ArgumentPointers, value) =
     !(value isa LLVM.Instruction || value isa LLVM.Argument && !haskey(pointers.parameters, value)) || haskey(pointers.values, value)
@@ -246,8 +280,17 @@ function trace_step(pointers::ArgumentPointers, inst::LLVM.Instruction)
         return given !== nothing && isempty(given) && only_computes(inst) ? NO_POINTER : nothing
     end
 
-    holds_several = inst isa Union{LLVM.ExtractElementInst,LLVM.InsertValueInst,LLVM.InsertElementInst,LLVM.ShuffleVectorInst,LLVM.ExtractValueInst}
-    operands = [(holds_several ? identity : as_offset)(known_pointers(pointers, value)) for value in inst.operands]
+    if inst isa LLVM.ExtractValueInst
+        aggregate = known_pointers(pointers, inst.operands[1])
+        return aggregate === nothing ? nothing : extracted_pointers(pointers, inst, aggregate)
+    elseif inst isa LLVM.ExtractElementInst
+        return known_pointers(pointers, inst.operands[1])
+    elseif inst isa Union{LLVM.InsertValueInst,LLVM.InsertElementInst,LLVM.ShuffleVectorInst}
+        # (behind these two stands which element it is)
+        return union_of([known_pointers(pointers, value) for value in inst.operands[1:2]])
+    end
+
+    operands = [as_offset(known_pointers(pointers, value)) for value in inst.operands]
     any(isnothing, operands) && return nothing
     derived = findall(!isempty, operands)
     if isempty(derived)
@@ -266,10 +309,6 @@ function trace_step(pointers::ArgumentPointers, inst::LLVM.Instruction)
     elseif inst isa Union{LLVM.BitCastInst,LLVM.AddrSpaceCastInst,LLVM.PtrToIntInst,LLVM.IntToPtrInst,LLVM.FreezeInst,
                           LLVM.TruncInst,LLVM.ZExtInst,LLVM.SExtInst}
         return operands[1]
-    elseif inst isa LLVM.ExtractValueInst
-        return extracted_pointers(pointers, inst, operands[1])
-    elseif inst isa Union{LLVM.ExtractElementInst,LLVM.InsertValueInst,LLVM.InsertElementInst,LLVM.ShuffleVectorInst}
-        return union_of(operands)
     end
     return nothing
 end
@@ -286,14 +325,14 @@ function extracted_pointers(pointers::ArgumentPointers, inst::LLVM.ExtractValueI
         value = aggregate
     end
     value isa LLVM.Argument && haskey(pointers.parameters, value) && !last(pointers.parameters[value]) || return all
-    return loaded_pointers(pointers, (value, offset), inst.value_type)
+    return loaded_pointers(pointers, (value, [offset]), inst.value_type)
 end
 
 ## what an instruction reads and writes
 
 # Assembly is only understood if it is made of these. All else may reach memory, like copies that find an array by a
 # descriptor of it.
-const COMPUTING_IN_ASSEMBLY = r"^(mov|cvt|cvta|add|addc|sub|subc|mul|mul24|mad|mad24|madc|fma|div|rem|abs|neg|min|max|rcp|rsqrt|sqrt|sin|cos|tanh|lg2|ex2|copysign|testp|and|or|xor|not|cnot|lop3|shl|shr|shf|bfe|bfi|bfind|brev|popc|clz|fns|sad|dp2a|dp4a|set|setp|selp|slct|prmt|shfl|vote|match|activemask|bar|barrier|createpolicy|nanosleep|pragma|trap)(\.|$)"
+const COMPUTING_IN_ASSEMBLY = r"^(mov|cvt|cvta|add|addc|sub|subc|mul|mul24|mad|mad24|madc|fma|div|rem|abs|neg|min|max|rcp|rsqrt|sqrt|sin|cos|tanh|lg2|ex2|copysign|testp|and|or|xor|not|cnot|lop3|shl|shr|shf|bfe|bfi|bfind|brev|popc|clz|fns|sad|dp2a|dp4a|set|setp|selp|slct|prmt|shfl|vote|match|activemask|bar|barrier|createpolicy|nanosleep|pragma|trap|exit)(\.|$)"
 
 # the statements of assembly without comments, or `nothing` if it can't be read. Behind them the constraints.
 function read_assembly(assembly::LLVM.InlineAsm)
@@ -344,7 +383,7 @@ function memory_accesses(inst::LLVM.Instruction)
             return Access[(inst.arguments[1], false, true), (inst.arguments[2], true, false)]
         elseif startswith(name, "llvm.memset.")
             return Access[(inst.arguments[1], false, true)]
-        elseif has_body(callee) || only_computes(inst) || startswith(name, r"llvm\.nvvm\.(barrier|bar\.|membar|fence)") || startswith(name, r"llvm\.(lifetime|assume|dbg|invariant|experimental\.noalias)\b")
+        elseif has_body(callee) || only_computes(inst) || startswith(name, r"llvm\.nvvm\.(barrier|bar\.|membar|fence)") || startswith(name, r"llvm\.(lifetime|assume|dbg|invariant|experimental\.noalias|trap|ubsantrap|debugtrap)\b")
             return Access[]
         end
         # an intrinsic that only touches memory through its pointer
@@ -360,7 +399,7 @@ function memory_accesses(inst::LLVM.Instruction)
     return "an instruction of type $(typeof(inst))"
 end
 
-# assembly that is made of loads and stores with addresses among its operands
+# assembly that is made of loads, stores and atomic operations with addresses among its operands
 function assembly_accesses(call::LLVM.CallBase)
     found = read_assembly(call.called_operand)
     found === nothing && return "assembly that can't be read"
@@ -371,12 +410,12 @@ function assembly_accesses(call::LLVM.CallBase)
         opcode = opcode_in(statement)
         occursin(COMPUTING_IN_ASSEMBLY, opcode) && continue
         # (memory of the kernel's own)
-        occursin(r"^(ld|st)\.(volatile\.)?(shared|local|param|const)\b", opcode) && continue
-        access = match(r"^(ld|st)\.(?:volatile\.)?global\.[^\[]*\[\s*\$\{?(\d+)[^\]]*\]", replace(statement, r"^@!?\S+\s+" => ""))
+        occursin(r"^(ld|st|atom|red)\.([\w:]+\.)*(shared|local|param|const)\b", opcode) && continue
+        access = match(r"^(ld|st|atom|red)\.(?:[\w:]+\.)*?global\.[^\[]*\[\s*\$\{?(\d+)[^\]]*\]", replace(statement, r"^@!?\S+\s+" => ""))
         access === nothing && return "assembly with $opcode"
         operand = parse(Int, access[2]) - outputs + 1
         1 <= operand <= length(call.arguments) || return "assembly with an address of its own"
-        push!(accesses, (call.arguments[operand], access[1] == "ld", access[1] == "st"))
+        push!(accesses, (call.arguments[operand], access[1] != "st", access[1] != "ld"))
     end
     return accesses
 end

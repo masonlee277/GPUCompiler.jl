@@ -44,6 +44,47 @@ r:
 store i32 9003, i32* %j, align 4
 ret i8* %q
 }
+define internal void @touch(i8* %p, i64 %n) noinline {
+%o = shl i64 %n, 2
+%e = getelementptr i8, i8* %p, i64 %o
+%w = bitcast i8* %e to i32*
+%j = getelementptr i32, i32* %w, i64 903
+store i32 9004, i32* %j, align 4
+ret void
+}
+define internal i64 @number(i64 %x, i64 %y, i1 %c) noinline {
+%s = select i1 %c, i64 %x, i64 %y
+ret i64 %s
+}
+define internal i8* @walk(i8* %p, i8* %q, i64 %n) noinline {
+%z = icmp eq i64 %n, 0
+br i1 %z, label %end, label %more
+end:
+%w = bitcast i8* %p to i32*
+%j = getelementptr i32, i32* %w, i64 904
+store i32 9005, i32* %j, align 4
+ret i8* %p
+more:
+%m = sub i64 %n, 1
+%r = call i8* @walk(i8* %q, i8* %p, i64 %m)
+ret i8* %r
+}
+define internal i8* @fetch(i8** %place) noinline {
+%p = load i8*, i8** %place, align 8
+%w = bitcast i8* %p to i32*
+%j = getelementptr i32, i32* %w, i64 905
+store i32 9006, i32* %j, align 4
+ret i8* %p
+}
+define internal i8* @same(i8* %p, i8* %q) noinline {
+ret i8* %p
+}
+define internal i8* @other(i8* %p, i8* %q) noinline {
+ret i8* %q
+}
+@cell_of_all = internal global i64 0, align 8
+@fixed = internal constant [2 x i64] [i64 $(at(6) % Int64), i64 $(at(4) % Int64)], align 8
+declare i8* @llvm.ptrmask.p0i8.i64(i8*, i64)
 declare i64 @llvm.umax.i64(i64, i64)
 declare i64 @llvm.umin.i64(i64, i64)
 declare i64 @llvm.bswap.i64(i64)
@@ -51,7 +92,7 @@ declare i64 @llvm.fshl.i64(i64, i64, i64)
 declare void @llvm.memcpy.p0i8.p0i8.i64(i8* noalias, i8* noalias, i64, i1)
 """
 function program(r)
-    code = String[]; allocas = String[]; n = Ref(0); id = Ref(0); shape_of = Dict{Int,Set{Int}}(9001 => Set([1]), 9002 => Set([4]), 9003 => Set([5]))
+    code = String[]; allocas = String[]; n = Ref(0); id = Ref(0); shape_of = Dict{Int,Set{Int}}(9001 => Set([1]), 9002 => Set([4]), 9003 => Set([5]), 9004 => Set([42]), 9005 => Set([44]), 9006 => Set([60]))
     new() = "%v$(n[] += 1)"; put(rest...) = (v = new(); push!(code, "$v = " * string(rest...)); v); slot(T) = (v = new(); push!(allocas, "$v = alloca $T, align 16"); v)
     adr = Tuple{String,Set{Int}}[]; small = ["%n", "%m"]; used = Ref(Set{Int}()); label = Ref(0); lab() = "x$(label[] += 1)"
     take() = ((v, s) = rand(r) < .6 ? adr[max(1, end - rand(r, 0:4))] : rand(r, adr); union!(used[], s); v)          # all addresses are i8* here
@@ -115,9 +156,51 @@ function program(r)
         k == 32 && return put("select i1 $(cond()), i8* $(take()), i8* inttoptr (i64 $(at(6) % Int64) to i8*)")
         k == 33 && return put("select i1 $(cond()), i8* $(take()), i8* $(ptr(put("load i64, i64* $(put("bitcast i8* $(args(88)) to i64*")), align 8")))")
         k == 34 && (x = put("load i64, i64* $(put("bitcast i8* $(args(88)) to i64*")), align 8"); return ptr(put("select i1 $(cond()), i64 $(num(take())), i64 $x")))
+        k == 35 && return ptr(put("select i1 $(cond()), i64 $(num(take())), i64 $(at(6) % Int64)"))
+        if k == 36      # a number that is an address travels in a struct beside a pointer
+            T = "{ i8*, i64 }"; s = put("load $T, $T* $(put("bitcast i8* $(args(80)) to $T*")), align 8"); t = put("insertvalue $T $(put("insertvalue $T undef, i8* $(take()), 0")), i64 $(num(take())), 1"); return ptr(put("extractvalue $T $(put("select i1 $(cond()), $T $s, $T $t")), 1"))
+        end
+        if k == 37      # the same, put in by hand
+            T = "{ i8*, i64 }"; u = put("load i64, i64* $(put("bitcast i8* $(args(88)) to i64*")), align 8"); t = put("insertvalue $T $(put("insertvalue $T undef, i8* $(take()), 0")), i64 $u, 1"); o = rand(r, 0:1); x = put("extractvalue $T $t, $o"); return o == 0 ? x : ptr(x)
+        end
+        k == 41 && (e = put("getelementptr [2 x i64], [2 x i64]* @fixed, i64 0, i64 $(put("and i64 $(N()), 1"))"); return ptr(put("load i64, i64* $e, align 8")))
+        k == 42 && (push!(code, "call void @touch(i8* $(take()), i64 $(N()))", "call void @touch(i8* $(rand(r) < .5 ? take() : ptr(num(take()))), i64 $(N()))"); return take())
+        if k == 43; x, y = num(take()), num(take()); return ptr(put("call i64 @number(i64 $x, i64 $y, i1 $(cond()))")); end
+        if k == 44; x, y = take(), take(); return put("call i8* @walk(i8* $x, i8* $y, i64 $(rand(r, 1:4)))"); end
+        if k == 45; push!(code, "store i64 $(num(take())), i64* @cell_of_all, align 8"); return ptr(put("load i64, i64* @cell_of_all, align 8")); end
+        if k == 46      # 48 bits hold an address as well
+            x = put("trunc i64 $(num(take())) to i48"); t = put("getelementptr i8*, i8** $(put("bitcast i8* $(argument(72)) to i8**")), i64 $(put("and i64 $(N()), 7"))"); y = rand(r) < .5 ? put("load i48, i48* $(put("bitcast i8** $t to i48*")), align 8") : put("trunc i64 $(num(take())) to i48"); return ptr(put("zext i48 $(put("select i1 $(cond()), i48 $x, i48 $y")) to i64"))
+        end
+        if k == 47; w = slot("i64"); x, y = num(take()), num(take()); push!(code, "store i64 $x, i64* $w, align 8"); d = put("sub i64 $y, $x"); put("atomicrmw add i64* $w, i64 $d monotonic"); return ptr(put("load atomic i64, i64* $w monotonic, align 8")); end
+        k == 48 && return ptr(put("load volatile i64, i64* $(put("bitcast i8* $(args(rand(r, SLOTS))) to i64*")), align 8"))
+        k == 49 && return put("call i8* @llvm.ptrmask.p0i8.i64(i8* $(take()), i64 -4)")
+        k == 50 && return put("addrspacecast i8 addrspace(1)* $(put("addrspacecast i8* $(take()) to i8 addrspace(1)*")) to i8*")
+        if k == 51; x = put("load i128, i128* $(put("bitcast i8* $(args(16)) to i128*")), align 8"); return ptr(put("trunc i128 $(rand(r) < .5 ? x : put("lshr i128 $x, 64")) to i64")); end
+        if k == 52      # which place of the arguments is loaded, is a choice as well
+            x, y = args(rand(r, SLOTS)), args(rand(r, SLOTS)); return put("load i8*, i8** $(put("bitcast i8* $(put("select i1 $(cond()), i8* $x, i8* $y")) to i8**")), align 8")
+        end
+        k == 53 && return put("load i8*, i8** $(put("inttoptr i64 $(put("add i64 $(put("ptrtoint i8* %args to i64")), $(rand(r, SLOTS))")) to i8**")), align 8")
+        if k == 54; v = vec("i8*", take(), take()); w = put("getelementptr i8, <2 x i8*> $v, <2 x i64> <i64 4, i64 8>"); return put("extractelement <2 x i8*> $w, i32 $(rand(r, 0:1))"); end
+        if k == 55; v, w = vec("i8*", take(), take()), vec("i8*", take(), take()); x = put("select <2 x i1> <i1 true, i1 false>, <2 x i8*> $v, <2 x i8*> $w"); return put("extractelement <2 x i8*> $x, i32 $(rand(r, 0:1))"); end
+        if k == 56; x, y = take(), take(); f = put("select i1 $(cond()), i8* (i8*, i8*)* @same, i8* (i8*, i8*)* @other"); return put("call i8* $f(i8* $x, i8* $y)"); end
+        if k == 57      # four ways meet
+            x, y, z, u = take(), take(), take(), take(); h, a, b, c, j = lab(), lab(), lab(), lab(), lab(); push!(code, "br label %$h", "$h:", "switch i64 $(N()), label %$j [ i64 1, label %$a i64 2, label %$b i64 3, label %$c ]", "$a:", "br label %$j", "$b:", "br label %$j", "$c:", "br label %$j", "$j:"); return put("phi i8* [ $x, %$h ], [ $y, %$a ], [ $z, %$b ], [ $u, %$c ]")
+        end
+        if k == 58; v = put("insertelement <2 x i64> <i64 $(at(6) % Int64), i64 $(at(6) % Int64)>, i64 $(num(take())), i32 $(rand(r, 0:1))"); return ptr(put("extractelement <2 x i64> $v, i32 $(rand(r, 0:1))")); end
+        if k == 59; T = "{ i8*, i64 }"; t = put("insertvalue $T $(put("insertvalue $T undef, i8* $(take()), 0")), i64 $(num(take())), 1"); s = put("select i1 $(cond()), $T $t, $T { i8* inttoptr (i64 $(at(6) % Int64) to i8*), i64 $(at(6) % Int64) }"); return rand(r) < .5 ? put("extractvalue $T $s, 0") : ptr(put("extractvalue $T $s, 1")); end
+        if k == 60      # one function loads from the arguments for one caller, and from the stack for another
+            w = slot("i8*"); push!(code, "store i8* $(take()), i8** $w, align 8"); x = put("call i8* @fetch(i8** $(put("bitcast i8* $(args(rand(r, SLOTS))) to i8**")))"); y = put("call i8* @fetch(i8** $w)"); return rand(r, (x, y))
+        end
+        if k == 61      # a loop that begins at a constant address
+            h, l, d = lab(), lab(), lab(); p, i, i2, z = new(), new(), new(), new(); x = num(take()); push!(code, "br label %$h", "$h:", "br label %$l", "$l:", "$p = phi i64 [ $(at(6) % Int64), %$h ], [ $x, %$l$l ]", "$i = phi i64 [ 0, %$h ], [ $i2, %$l$l ]", "$i2 = add i64 $i, 1", "$z = icmp slt i64 $i2, 2", "br i1 $(cond()), label %$d, label %$l$l", "$l$l:", "br i1 $z, label %$l, label %$d", "$d:"); return ptr(p)
+        end
+        if k == 62; push!(code, "call void @touch(i8* inttoptr (i64 $(at(6) % Int64) to i8*), i64 $(N()))"); return ptr(put("call i64 @number(i64 $(num(take())), i64 $(at(6) % Int64), i1 $(cond()))")); end
+        if k == 38      # structs that are built from zeros, as in the flux kernels
+            T = "{ { float, [1 x i8*] }, [2 x float] }"; made() = (s = put("insertvalue $T zeroinitializer, float 1.0, 0, 0"); s = put("insertvalue $T $s, i8* $(take()), 0, 1, 0"); put("insertvalue $T $s, float 2.0, 1, 0")); x = made(); y = made(); return put("extractvalue $T $(put("select i1 $(cond()), $T $x, $T $y")), 0, 1, 0")
+        end
     end
     foreach(o -> push!(adr, (argument(o), Set{Int}())), shuffle(r, SLOTS)[1:3])
-    for part in 1:rand(r, 1:3); for _ in 1:rand(r, 2:7); k = rand(r, OUTSIDE[] ? (1:34) : (1:31)); v = shape(k); push!(adr, (v, copy(used[]))); end; for _ in 1:rand(r, 1:3); used[] = Set{Int}(); store(take()); end; end
+    for part in 1:rand(r, 1:3); for _ in 1:rand(r, 2:7); k = rand(r) < .6 ? rand(r, OUTSIDE[] ? (41:62) : [42:57; 60]) : rand(r, OUTSIDE[] ? (1:38) : [1:31; 38]); v = shape(k); push!(adr, (v, copy(used[]))); end; for _ in 1:rand(r, 1:3); used[] = Set{Int}(); store(take()); end; end
     return """
     define void @entry(i8* %args, i8 %q_) {
     entry:
@@ -170,10 +253,10 @@ function main(programs, first_seed)
     return (; known, unknown, wrong, failed)
 end
 
-@testset "other random programs, arrays as $as$(outside ? ", and addresses from outside" : "")" for (as, outside) in
-        (("mixed", false), ("pointers", false), ("numbers", false), ("mixed", true))
+@testset "other random programs, arrays as $as$(outside ? ", and addresses from outside" : "")" for (as, outside, seed) in
+        (("mixed", false, 1), ("pointers", false, 1), ("numbers", false, 1), ("mixed", true, 1), ("pointers", true, 9_000_001))
     AS[], OUTSIDE[] = as, outside
-    (; known, wrong, failed) = main(150, 1)
+    (; known, wrong, failed) = main(200, seed)
     @test wrong == failed == 0
     @test known > 150
 end
