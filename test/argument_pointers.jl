@@ -356,6 +356,21 @@ end
         @test of("by_quotient") == [A]
         @test of("by_address") == of("by_loaded") == of("by_pointers") == :unknown
     end
+    # A vector of constants holds no address, unless one of them is made of one
+    for (constant, known) in ("<float 2.0, float 3.0>" => true, "<float 2.0, float 2.0>" => true, "poison" => true, "<float 2.0, float poison>" => true,
+                              "<float 2.0, float bitcast (i32 ptrtoint (ptr @other to i32) to float)>" => false)
+        traced("""
+                %f = sitofp i64 %n to float
+                %v0 = insertelement <2 x float> poison, float %f, i32 0
+                %v = insertelement <2 x float> %v0, float %f, i32 1
+                %w = fmul <2 x float> %v, $constant
+                %e = extractelement <2 x float> %w, i32 1
+                %i = fptosi float %e to i64
+                %by_vector = getelementptr i8, ptr %a, i64 %i
+                """; others="@other = external global i32") do of, _, pointers, named
+            @test of("by_vector") == (known ? [A] : :unknown)
+        end
+    end
     # whatever isn't known may reach any memory
     for text in ("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [\$0], [\$1, {0, 0, 0}], [\$0];",
                  "discard.global.L2 [\$0], 128;", "prefetch.global.L2 [\$0];", "st.f32 [\$0], 1.0;",
