@@ -13,16 +13,14 @@
 #   exports write-only streaming scopes (`gpu.writeonly_streaming_scopes` + `!nontemporal`)
 #   and read-only L2::256B scopes (`gpu.readonly_l2_256b_scopes`).
 
-# Trace a pointer back to the pointer it was derived from in the arguments of `f`. Returns
-# `(param, offset)`, identifying the pointer stored at byte `offset` of LLVM parameter
-# `param`, or `nothing` when the pointer cannot be traced back to an argument.
+# Where in the arguments of a kernel is this? Returns `(param, offset)`: byte `offset` of LLVM parameter
+# `param`, or `nothing` if it is somewhere else. (See `ArgumentPointers` for the pointers in the arguments
+# that an address was derived from.)
 struct ArgumentOrigins
     dl::LLVM.DataLayout
     params::Dict{LLVM.Argument,Int}
     cache::Dict{LLVM.Value,Any}
 end
-
-const PENDING = :pending
 
 # where in the arguments does this aggregate value come from?
 function aggregate_origin(o::ArgumentOrigins, val::LLVM.Value)
@@ -61,73 +59,6 @@ function address_origin(o::ArgumentOrigins, ptr::LLVM.Value)
         else
             return nothing
         end
-    end
-end
-
-function pointer_origin(o::ArgumentOrigins, val::LLVM.Value)
-    cached = get(o.cache, val, nothing)
-    cached === PENDING && return PENDING
-    haskey(o.cache, val) && return cached
-    o.cache[val] = PENDING
-    origin = _pointer_origin(o, val)
-    if origin === PENDING
-        # only derived from a value that is still being traced; trace it again once that
-        # value's origin is known
-        delete!(o.cache, val)
-    else
-        o.cache[val] = origin
-    end
-    return origin
-end
-
-function merge_origins(o::ArgumentOrigins, vals)
-    origin = PENDING
-    for val in vals
-        other = pointer_origin(o, val)
-        # a cycle back to a value that is being traced adds no new origin
-        other === PENDING && continue
-        other === nothing && return nothing
-        if origin === PENDING
-            origin = other
-        elseif origin != other
-            return nothing
-        end
-    end
-    return origin === PENDING ? nothing : origin
-end
-
-function _pointer_origin(o::ArgumentOrigins, val::LLVM.Value)
-    if val isa LLVM.GetElementPtrInst || val isa LLVM.BitCastInst ||
-       val isa LLVM.AddrSpaceCastInst || val isa LLVM.PtrToIntInst ||
-       val isa LLVM.IntToPtrInst || val isa LLVM.FreezeInst
-        return pointer_origin(o, val.operands[1])
-    elseif val isa LLVM.ConstantExpr
-        return nothing
-    elseif val isa LLVM.AddInst || val isa LLVM.SubInst || val isa LLVM.OrInst ||
-           val isa LLVM.AndInst
-        # pointer arithmetic on integers: at most one side may be derived from a pointer
-        lhs, rhs = val.operands
-        a = pointer_origin(o, lhs)
-        b = pointer_origin(o, rhs)
-        if val isa LLVM.SubInst
-            return b === nothing ? a : nothing
-        elseif a === nothing
-            return b
-        elseif b === nothing
-            return a
-        else
-            return nothing
-        end
-    elseif val isa LLVM.PHIInst
-        return merge_origins(o, [first(x) for x in val.incoming])
-    elseif val isa LLVM.SelectInst
-        return merge_origins(o, val.operands[2:3])
-    elseif val isa LLVM.ExtractValueInst
-        return aggregate_origin(o, val)
-    elseif val isa LLVM.LoadInst
-        return address_origin(o, val.operands[1])
-    else
-        return nothing
     end
 end
 
@@ -196,7 +127,7 @@ function (self::ArgumentAliasScopes)(mod::LLVM.Module)
     length(all_classes) >= 2 || return false
 
     # find the class of every access we can trace to an argument
-    o = ArgumentOrigins(mod.datalayout, params, Dict{LLVM.Value,Any}())
+    o = ArgumentPointers(job, f)
     tagged = Tuple{LLVM.Instruction,Vector{Int}}[]
     for bb in f.blocks, inst in bb.instructions
         ptrs = accessed_pointers(inst)
