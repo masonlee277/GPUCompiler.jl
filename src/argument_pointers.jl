@@ -412,7 +412,7 @@ end
 
 # Assembly is only understood if it is made of these. All else may reach memory, like copies that find an array by a
 # descriptor of it.
-const COMPUTING_IN_ASSEMBLY = r"^(mov|cvt|cvta|add|addc|sub|subc|mul|mul24|mad|mad24|madc|fma|div|rem|abs|neg|min|max|rcp|rsqrt|sqrt|sin|cos|tanh|lg2|ex2|copysign|testp|and|or|xor|not|cnot|lop3|shl|shr|shf|bfe|bfi|bfind|brev|popc|clz|fns|sad|dp2a|dp4a|set|setp|selp|slct|prmt|shfl|vote|match|activemask|bar|barrier|createpolicy|nanosleep|pragma|trap|exit)(\.|$)"
+const COMPUTING_IN_ASSEMBLY = r"^(mov|cvt|cvta|add|addc|sub|subc|mul|mul24|mad|mad24|madc|fma|div|rem|abs|neg|min|max|rcp|rsqrt|sqrt|sin|cos|tanh|lg2|ex2|copysign|testp|and|or|xor|not|cnot|lop3|shl|shr|shf|bfe|bfi|bfind|brev|popc|clz|fns|sad|dp2a|dp4a|set|setp|selp|slct|prmt|shfl|vote|match|activemask|bar|barrier|createpolicy|nanosleep|pragma|trap|exit|bra)(\.|$)"
 
 # the statements of assembly without comments, or `nothing` if it can't be read. Behind them the constraints.
 function read_assembly(assembly::LLVM.InlineAsm)
@@ -420,6 +420,8 @@ function read_assembly(assembly::LLVM.InlineAsm)
     text === nothing && return nothing
     code = replace(text[1], r"\\0[AaDd]" => "\n", r"\\09" => " ", "\\22" => "\"", "\\5C" => "\\")
     code = replace(code, r"//[^\n]*" => "", r"/\*.*?\*/"s => "")
+    # (a label is only the place that a branch jumps to. In assembly it has a number of its own)
+    code = replace(code, r"[\w$]*\$\{:uid\}\w*:(?!:)" => "")
     statements = filter!(!isempty, [String(strip(statement)) for statement in eachsplit(code, ';')])
     return statements, text[2]
 end
