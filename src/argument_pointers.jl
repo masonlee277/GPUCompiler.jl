@@ -19,7 +19,12 @@ const NO_POINTER = PointerSet()
 const OWN_MEMORY = PointerSet(((0, 0),))
 # a number that was loaded from memory, and may be the address of anything
 const LOADED_NUMBER = PointerSet(((-1, 0),))
-is_number(set::PointerSet) = isempty(set) || set == LOADED_NUMBER
+# any other number that is large enough for an address. In a sum with a pointer it is an offset. But where a value is one of several
+# (a choice, a loop, a function that is called twice), it may be the address itself: `cond ? a : address` isn't always `a`
+const PLAIN_NUMBER = PointerSet(((-2, 0),))
+is_number(set::PointerSet) = all(((parameter, _),) -> parameter < 0, set)
+# a set as the operand of a sum
+as_offset(set) = set == PLAIN_NUMBER ? NO_POINTER : set
 
 # where a value of type `T` has pointers, in bytes. `nothing` if its layout isn't known
 function pointer_offsets(@nospecialize(T))
@@ -80,7 +85,8 @@ function trace!(pointers::ArgumentPointers)
             if inst isa LLVM.CallBase && has_body(inst.called_operand)
                 changed |= pass_arguments!(pointers, inst)
             end
-            changed |= note!(pointers, inst, trace(pointers, inst))
+            now = trace(pointers, inst)
+            now === missing || (changed |= note!(pointers, inst, now))
         end
     end
     return pointers
@@ -101,6 +107,7 @@ function pass_arguments!(pointers::ArgumentPointers, call::LLVM.CallBase)
     changed = !(callee in pointers.functions)
     changed && push!(pointers.functions, callee)
     for (parameter, value) in zip(callee.parameters, call.arguments)
+        is_seen(pointers, value) || continue
         changed |= note!(pointers, parameter, known_pointers(pointers, value))
         now = parameter_address(pointers, value)
         before = get(pointers.addresses, parameter, now)
@@ -123,8 +130,8 @@ instructions that a pass has added since.
 `(0, 0)` stands for memory of the kernel's own, and for constants.
 """
 function pointers_of(pointers::ArgumentPointers, value::LLVM.Value)
-    found = known_pointers(pointers, value, nothing)
-    return found === nothing || !isdisjoint(found, LOADED_NUMBER) ? nothing : found
+    found = as_offset(known_pointers(pointers, value, nothing))
+    return found === nothing || any(((parameter, _),) -> parameter < 0, found) ? nothing : found
 end
 
 """
@@ -145,11 +152,12 @@ function known_pointers(pointers::ArgumentPointers, value::LLVM.Value, unseen=NO
     elseif value isa LLVM.Argument
         number, offsets, by_reference = pointers.parameters[value]
         # (the address of a parameter is only good for reading it, see `parameter_address`)
-        return by_reference || offsets === nothing ? nothing : PointerSet((number, at) for at in offsets)
+        return by_reference || offsets === nothing ? nothing :
+               number_if_empty(PointerSet((number, at) for at in offsets), value.value_type)
     elseif value isa LLVM.GlobalVariable
         return value.value_type.addrspace in (3, 4, 5) || value.constant ? OWN_MEMORY : nothing
     elseif value isa LLVM.ConstantExpr
-        return union_of([known_pointers(pointers, operand, unseen) for operand in value.operands])
+        return number_if_empty(union_of([known_pointers(pointers, operand, unseen) for operand in value.operands]), value.value_type)
     elseif value isa Union{LLVM.Function,LLVM.InlineAsm}
         return nothing
     elseif value isa LLVM.Constant
@@ -195,8 +203,26 @@ function loaded_pointers(pointers::ArgumentPointers, (parameter, offset), T::LLV
     return PointerSet((number, at) for at in offsets if at < offset + bytes && offset < at + sizeof(Int))
 end
 
+number_if_empty(set, T::LLVMType) = set !== nothing && isempty(set) && could_be_pointer(T) ? PLAIN_NUMBER : set
+
 # one step: where an instruction has its value from, if the others are right
+# (`missing`: what it needs hasn't been looked at yet. That says nothing about it, and mustn't be taken for a number)
 function trace(pointers::ArgumentPointers, inst::LLVM.Instruction)
+    ways = inst isa LLVM.PHIInst ? [first(incoming) for incoming in inst.incoming] :
+           inst isa LLVM.CallBase && has_body(inst.called_operand) ? returned_values(inst.called_operand) : nothing
+    ready = ways === nothing ? all(value -> is_seen(pointers, value), inst.operands) :
+            isempty(ways) || any(value -> is_seen(pointers, value), ways)
+    return ready ? number_if_empty(trace_step(pointers, inst), inst.value_type) : missing
+end
+
+is_seen(pointers::ArgumentPointers, value) =
+    !(value isa LLVM.Instruction || value isa LLVM.Argument && !haskey(pointers.parameters, value)) || haskey(pointers.values, value)
+
+# one of several values, of those that have been looked at
+one_of(pointers::ArgumentPointers, values) =
+    union_of([known_pointers(pointers, value) for value in values if is_seen(pointers, value)])
+
+function trace_step(pointers::ArgumentPointers, inst::LLVM.Instruction)
     T = inst.value_type
     T isa Union{LLVM.FloatingPointType,LLVM.VoidType} && return NO_POINTER
     T isa LLVM.IntegerType && T.width == 1 && return NO_POINTER
@@ -208,19 +234,20 @@ function trace(pointers::ArgumentPointers, inst::LLVM.Instruction)
     elseif inst isa LLVM.AllocaInst
         return OWN_MEMORY
     elseif inst isa LLVM.PHIInst
-        return union_of([known_pointers(pointers, first(incoming)) for incoming in inst.incoming])
+        return one_of(pointers, [first(incoming) for incoming in inst.incoming])
     elseif inst isa LLVM.SelectInst
-        return union_of([known_pointers(pointers, value) for value in inst.operands[2:3]])
+        return one_of(pointers, inst.operands[2:3])
     elseif inst isa Union{LLVM.AtomicRMWInst,LLVM.AtomicCmpXchgInst}
         return could_be_pointer(T) ? LOADED_NUMBER : NO_POINTER
     elseif inst isa LLVM.CallBase
-        has_body(inst.called_operand) && return union_of([known_pointers(pointers, value) for value in returned_values(inst.called_operand)])
+        has_body(inst.called_operand) && return one_of(pointers, returned_values(inst.called_operand))
         could_be_pointer(T) || return NO_POINTER
-        given = union_of([known_pointers(pointers, value) for value in inst.arguments])
+        given = union_of([as_offset(known_pointers(pointers, value)) for value in inst.arguments])
         return given !== nothing && isempty(given) && only_computes(inst) ? NO_POINTER : nothing
     end
 
-    operands = [known_pointers(pointers, value) for value in inst.operands]
+    holds_several = inst isa Union{LLVM.ExtractElementInst,LLVM.InsertValueInst,LLVM.InsertElementInst,LLVM.ShuffleVectorInst,LLVM.ExtractValueInst}
+    operands = [(holds_several ? identity : as_offset)(known_pointers(pointers, value)) for value in inst.operands]
     any(isnothing, operands) && return nothing
     derived = findall(!isempty, operands)
     if isempty(derived)

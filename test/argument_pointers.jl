@@ -118,6 +118,35 @@ end
     end
 end
 
+# A number is an offset in a sum, but it may also be an address itself
+@testset "a number among pointers" begin
+    traced("""
+            %odd = trunc i64 %n to i1
+            %n_pointer = inttoptr i64 %n to ptr
+            %a_or_number = select i1 %odd, ptr %a, ptr %n_pointer
+            %word = load i64, ptr %a
+            %low = trunc i64 %word to i32
+            %shifted = lshr i64 %word, 32
+            %high = trunc i64 %shifted to i32
+            %low_part = zext i32 %low to i64
+            %high_part = zext i32 %high to i64
+            %up = shl i64 %high_part, 32
+            %whole = or i64 %up, %low_part
+            %a_or_halves = select i1 %odd, i64 %a_int, i64 %whole
+            br label %loop
+        loop:
+            %p = phi i64 [ %a_int, %entry ], [ %whole, %loop ]
+            %k = phi i64 [ 0, %entry ], [ %next, %loop ]
+            %moved = add i64 %a_int, %k
+            %next = add i64 %k, 4
+            br i1 %odd, label %loop, label %done
+        done:
+            """) do of, _, pointers, named
+        @test of("a_or_number") == of("a_or_halves") == of("p") == :unknown
+        @test of("k") == of("next") == [] && of("moved") == [A]
+    end
+end
+
 @testset "addresses from memory" begin
     traced("""
             %other = load ptr, ptr %a
