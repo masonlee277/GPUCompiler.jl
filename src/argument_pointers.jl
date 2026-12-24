@@ -335,11 +335,13 @@ function is_made_of_addresses(pointers::ArgumentPointers, index::LLVM.Value)
         value, path = pop!(remaining)
         (value, path) in seen && continue
         push!(seen, (value, path))
-        if value isa Union{LLVM.ConstantInt,LLVM.ConstantFP,LLVM.UndefValue,LLVM.ICmpInst,LLVM.FCmpInst} ||
-           value isa LLVM.Constant && LLVM.isnull(value)
-            # (A comparison can't tell a distance. That a choice or a branch depends on a bit of an address isn't looked at
-            # either. No compiler puts an address together from such bits, but that is an assumption)
+        if value isa Union{LLVM.ConstantData,LLVM.ICmpInst,LLVM.FCmpInst} || value isa LLVM.Constant && LLVM.isnull(value)
+            # (Numbers, vectors of them, `undef` and `poison`: constants that are made of nothing else. A comparison can't
+            # tell a distance. That a choice or a branch depends on a bit of an address isn't looked at either. No compiler
+            # puts an address together from such bits, but that is an assumption)
             continue
+        elseif value isa LLVM.ConstantAggregate && isempty(path)
+            also(value.operands, path)
         elseif value isa Union{LLVM.LoadInst,LLVM.AtomicRMWInst,LLVM.AtomicCmpXchgInst}
             place = constant_place(pointers, value.operands[1])
             if place === nothing
